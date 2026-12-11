@@ -1,22 +1,112 @@
-- **v0.16.0**：工作台新增「模型」设置（header 按钮 → 选择派活默认模型，同步到服务器 ~/.butler/config.json，butler CLI 读取为 spawn 默认模型）；skill 3.10.0
+# Butler 管家 · Rune 桌面插件
+
+跨会话待验收工作台：项目分组看板、任务状态流转、会话健康扫描、附件管理与 agent 协作。
+
+- 当前版本：**v0.16.0**（内置 skill 3.10.0）
+- 仓库：https://github.com/guolong123/rune-butler
+
+## 功能
+
+**待验收工作台**（会话侧栏「管家」面板）
+- 按项目分组（默认），可切换按状态 / 按会话分组
+- 卡片式待办：状态徽标、标题、详情摘要、项目、来源会话、附件/链接/回复数、更新时间
+- 五态状态流转：计划 → 进行中 → 待确认 → 阻塞 / 已完成
+- 仪表盘：KPI（待验收/进行中/待确认/需关注）、完成进度、状态分布、近 7 日完成
+
+**详情弹窗**
+- Markdown 全文渲染，长内容可滚动
+- 任务时间线：每次状态/标题/详情/表单/项目/附件变化都保留旧值与新值（按时间倒序）
+- 表单交互：单选 / 多选 / 文本，已回答后锁定，可「重新回答」
+- 附件：本地导入、打开、定位、删除
+- 直接回复管家（发送到管家会话）
+
+**附件**
+- 用户侧：原生文件选择器导入（支持多选），存插件数据目录
+- agent 侧：可通过 MCP 上传（base64 内容或从 URL / 服务器路径拉取）、读取文本附件
+- 清理：条目删除即清理；已完成条目保留 30 天后自动清理；全局上限 500MB（只回收已完成条目的）
+
+**会话协作**
+- 会话动态扫描：运行中的会话、近 7 天被中断/失败的会话，可一键跳转或忽略
+- 早间巡检：每天 9:00 整理近 7 天会话，结果并入看板（`~/.butler/digest.json`）
+- worker 回报：worker 会话结束时把【worker 回报】发给管家（附最近用户输入与最后回复）
+- 用户消息通知：用户向任意会话发消息时通知管家判定是否登记看板
+- 管家豁免：豁免的会话不再向管家转发消息与回报
+- 子会话（subagent）的消息与回报始终不转发
+
+**管家基础设施**
+- 管家 agent（`butler`）与 skill 自动同步到服务器，随插件版本更新
+- 设为管家时自动切换会话 agent（若服务器上存在 `butler` agent）
+- 「模型」设置：派活默认模型，同步到服务器 `~/.butler/config.json`
+
+## MCP 工具（agent 使用）
+
+| 工具 | 签名 |
+|---|---|
+| `butler_list` | `{ status?: "open"\|"done"\|"all", state?, priority? }` |
+| `butler_add` | `{ title, status?, project?, priority?, detail?, links?, attachments?, form?, session_id?, server? }` |
+| `butler_update` | `{ id, title?, status?, project?, priority?, detail?, links?, attachments?, form?, session_id?, server? }` |
+| `butler_done` | `{ id }` |
+| `butler_remove` | `{ id }` |
+| `butler_attachment` | `{ id, name }` — 读取本地附件文本内容（≤256KB） |
+| `butler_scan` | `{}` |
+| `butler_digest` | `{}` |
+
+`attachments` 每项：`{ name, path?, url?, size?, mime?, data?, fetch? }`。`data` 为 base64 内容（上传到用户机器）；`fetch: true` 时从 `url` 或服务器 `path` 拉取。
+
+## 安装
+
+1. 下载 `rune-butler.zip`（http://192.168.10.78:8765/rune-butler.zip），解压得到 `butler/` 文件夹
+2. 复制到 Rune 插件目录：
+   - Linux：`~/.local/share/rune-opencode/plugins/butler/`
+   - macOS：`~/Library/Application Support/rune-opencode/plugins/butler/`
+   - Windows：`%APPDATA%\rune-opencode\plugins\butler\`
+3. 重启 Rune，或在 Settings → Extensions → Plugins 里点 Reload
+4. 首次运行会询问「Enable plugin "butler"?」，允许即可
+5. 验证：会话里输入 `/butler` 打开工作台
+
+## 配套
+
+- **管家会话**：输入 `/butler-me` 或点面板「设为管家」，worker 回报会发到这里
+- **butler CLI**（服务器侧派活）：`~/.butler/bin/butler`
+  ```bash
+  butler spawn --type <类型> --title "<标题>" --brief <简报文件> [--dir <目录>] [--session <ses_id>] [--model provider/model]
+  butler ps / butler wait <job> / butler stop <job> / butler done <job> --result "…"
+  ```
+  未传 `--model` 时使用看板「模型」设置里的默认模型；续接已有会话继承原会话模型。
+
+## 数据与存储
+
+- 看板数据：Rune 本地 Store（不跨机器同步）
+- 附件文件：插件数据目录 `attachments/<条目 id>/`
+- 管家配置：服务器 `~/.butler/config.json`（模型）、`~/.butler/jobs.json`（派活登记）
+
+## 开发
+
+- 零构建：改完文件保存即热重载（dev 构建或 `--plugin-hot` 启动）
+- 修改 `plugin.toml` 的 `version` 后需要重新加载
+- 打包：将插件目录压缩为 zip 后放到文件服务器
+
+## 更新日志
+
+- **v0.16.0**：工作台新增「模型」设置（header 按钮 → 选择派活默认模型，同步到服务器 `~/.butler/config.json`，butler CLI 读取为 spawn 默认模型）；skill 3.10.0
 - **v0.15.6**：详情弹窗回到 x-large（Rune 弹窗只支持固定预设，无法自定义 1280×960）
 - **v0.15.5**：详情弹窗改为 fullscreen（占满窗口，四周留 16pt）
 - **v0.15.4**：详情与完成历史弹窗放大到 x-large（880×680），展示更多内容
 - **v0.15.3**：标题必须跟工作内容同步（工具描述 + skill 3.9.0 规则：阶段变化时同时更新 title，不只改 detail）
 - **v0.15.2**：面板顶部工具条新增「豁免」按钮（当前会话一键管家豁免）
 - **v0.15.1**：详情弹窗「来源会话」行新增豁免按钮（会话列表右键菜单属于宿主，插件无法扩展）
-- **v0.15.0**：管家豁免——消息右键菜单 / 命令 /butler-exempt / 会话分组头部按钮，豁免后该会话的消息与回报不再转发给管家
+- **v0.15.0**：管家豁免——消息右键菜单 / 命令 `/butler-exempt` / 会话分组头部按钮，豁免后该会话的消息与回报不再转发给管家
 - **v0.14.2**：detail 只写当前状态（工具描述明确不重复旧内容，历史由时间线承载）；skill 3.8.0
-- **v0.14.1**：修复新问题被误标「已回答」——form 更新时仅在同一问题且选项仍有效时保留答案；新增 clearAnswer 参数
-- **v0.14.0**：管家 agent 随插件自动同步到服务器（~/.config/opencode/agent/butler.md，permission task deny），新会话可选用；命令「Butler: 重新同步管家 agent」
-- **v0.13.3**：设为管家时自动把该会话的 agent 切换为 butler agent（若服务器上存在），通过 POST /api/session/{id}/agent
+- **v0.14.1**：修复新问题被误标「已回答」——form 更新时仅在同一问题且选项仍有效时保留答案；新增 `clearAnswer` 参数
+- **v0.14.0**：管家 agent 随插件自动同步到服务器（`~/.config/opencode/agent/butler.md`，permission task deny），新会话可选用；命令「Butler: 重新同步管家 agent」
+- **v0.13.3**：设为管家时自动把该会话的 agent 切换为 butler agent（若服务器上存在），通过 `POST /api/session/{id}/agent`
 - **v0.13.2**：子会话（subagent）的消息不再转发给管家、子会话不触发 worker 回报；管家会话调用 subagent 时弹出纪律警告；skill 3.7.0 明确禁止管家用 subagent 执行任务
 - **v0.13.1**：待办卡片上显示附件数量（有附件时）
-- **v0.13.0**：附件支持 fetch 拉取——从 URL（Http.FetchAsync，临时文件服务/任意地址）或服务器路径（fs/read）下载文件到你机器，无需把内容塞进工具参数
-- **v0.12.2**：「+ 添加附件」优先使用 Rune 原生文件选择器 Workspace.PickFileAsync（可多选），系统命令仅作回退；附件区块新增「文件夹」按钮
-- **v0.12.1**：新增 MCP 工具 butler_attachment，agent 可读取用户本地附件内容（文本，≤256KB）；skill 3.6.0
-- **v0.12.0**：agent 可通过 attachments.data（base64）把文件上传到用户机器，落盘为本地附件；skill 3.5.0
-- **v0.11.3**：修复 macOS 导入附件失败（BSD stat 不支持 -c，改用 wc -c；去掉 BSD 工具不认的 --）
+- **v0.13.0**：附件支持 fetch 拉取——从 URL（`Http.FetchAsync`，临时文件服务/任意地址）或服务器路径（fs/read）下载文件到你机器，无需把内容塞进工具参数
+- **v0.12.2**：「+ 添加附件」优先使用 Rune 原生文件选择器 `Workspace.PickFileAsync`（可多选），系统命令仅作回退；附件区块新增「文件夹」按钮
+- **v0.12.1**：新增 MCP 工具 `butler_attachment`，agent 可读取用户本地附件内容（文本，≤256KB）；skill 3.6.0
+- **v0.12.0**：agent 可通过 `attachments.data`（base64）把文件上传到用户机器，落盘为本地附件；skill 3.5.0
+- **v0.11.3**：修复 macOS 导入附件失败（BSD stat 不支持 `-c`，改用 `wc -c`；去掉 BSD 工具不认的 `--`）
 - **v0.11.2**：「+ 添加附件」改为弹出系统文件选择框（macOS osascript / Linux zenity、kdialog）；选择器不可用时回退手动输入路径
 - **v0.11.1**：附件导入框默认收起（改为「+ 添加附件」按钮展开，带「不是回复框」说明），避免被误当成回复/备注框
 - **v0.11.0**：附件支持——本地文件导入（插件数据目录）、MCP attachments 元数据、打开/定位/删除；完成条目保留 30 天后自动清理，全局上限 500MB（仅回收已完成条目）；skill 3.4.0
@@ -24,86 +114,46 @@
 - **v0.10.2**：用户向会话发消息时也通知管家判定是否登记看板（明确标注不是发给管家的任务，去重且跳过看板内部消息）；worker 回报附带最近用户输入；skill 3.2.0
 - **v0.10.1**：详情弹窗新增任务时间线（按时间倒序）——每次状态/标题/详情/表单/项目变化都记录旧值和新值，不再只保留最新内容
 - **v0.10.0**：看板改版——按项目分组（默认，可切状态/会话）、卡片式待办、五态状态流转（计划/进行中/待确认/阻塞/已完成）、弱化优先级；butler 工具新增 status 与 project 字段；skill 3.0.0
-- **v0.9.11**：修复表单答案从未落库的根因——submitForm/renderForm 局部变量 state 遮蔽外层 state()，提交后抛 TypeError 导致答案不保存、窗口不关闭、「重新回答」失效
-- **v0.9.10**：修复文本表单无法输入——弹窗内单行 ui.field 输入不生效，改用与「回复管家」一致的多行输入（Mod+Enter 提交）
-# Butler 管家 — Rune 桌面插件（v0.2.0）
-
-跨会话待办工作台：优先级待办清单 + 会话健康扫描。
-
-## 功能
-
-- **待办工作台面板**：会话侧栏「管家」标签页，按 P0/P1/P2 分组显示待办，可添加、完成、恢复
-- **会话头角标**：每个会话标题栏显示「待办 N」按钮，一键打开工作台
-- **会话健康扫描**：自动列出运行中、近 7 天 interrupted/failed 的会话，可一键跳转
-- **agent 工具**（MCP）：远端 agent 可通过 `butler_list` / `butler_add` / `butler_update` / `butler_done` / `butler_scan` 维护看板
-  - 输入支持优先级前缀：`P0 修复登录崩溃` → P0；无前缀默认 P1
-
-## 安装（在你的笔记本上）
-
-1. 解压本 zip，得到 `butler/` 文件夹
-2. 复制到 Rune 插件目录：
-   - Linux: `~/.local/share/rune-opencode/plugins/butler/`
-   - macOS: `~/Library/Application Support/rune-opencode/plugins/butler/`
-   - Windows: `%APPDATA%\rune-opencode\plugins\butler\`
-3. 重启 Rune（或在 Settings → Extensions → Plugins 里 Reload）
-4. 首次运行会弹出「Enable plugin "butler"?」信任确认，允许即可
-5. 验证：`opencode-desktop --plugin-index` 应列出 butler；或直接在会话里输入 `/butler`
-
-## 开发迭代
-
-- 插件零构建，改完文件保存即热重载（dev 构建或 `--plugin-hot` 启动）
-- 修改 `plugin.toml` 里的 `version` 后需要重新加载
-
-## 已知限制（v0.1.0）
-
-- 待办数据存在本地 Rune（Store），不跨机器同步；agent 通过 MCP 工具写入本机看板
-- 扫描使用当前连接的 server（`/api/session?limit=80`），多 server 场景取第一个 tab 的 server
-- PR 状态（Gitee/GitHub）暂未自动检测，由管家 agent 通过 `butler_add` 手动登记
-
-## 更新日志
-
-- **v0.3.0**：安装时自动注册 butler skill（经一次性 automation 写入服务器的 skills 目录，带版本守卫与旧任务清理；`/` 命令可手动重同步）
-- **v0.9.2**：表单提交后自动关闭弹窗并防重复提交；butler_add 正确传递 form；skill 2.1.0 明确 worker 回报中的待决策问题必须登记
+- **v0.9.11**：修复表单答案从未落库的根因——`submitForm`/`renderForm` 局部变量 `state` 遮蔽外层 `state()`，提交后抛 TypeError 导致答案不保存、窗口不关闭、「重新回答」失效
+- **v0.9.10**：修复文本表单无法输入——弹窗内单行 `ui.field` 输入不生效，改用与「回复管家」一致的多行输入（Mod+Enter 提交）
+- **v0.9.2**：表单提交后自动关闭弹窗并防重复提交；`butler_add` 正确传递 form；skill 2.1.0 明确 worker 回报中的待决策问题必须登记
 - **v0.9.1**：修复弹窗内输入框文字延迟显示（编辑器 Changed 信号接入重绘）
-- **v0.9.0**：看板内交互——详情用 Markdown 渲染完整内容；支持单选/多选/文本表单直接回答（提交后自动发给管家）；
-  底部可直接回复管家（发送到管家会话）；待办新增 form 字段（butler_add/update 支持）
+- **v0.9.0**：看板内交互——详情用 Markdown 渲染完整内容；支持单选/多选/文本表单直接回答（提交后自动发给管家）；底部可直接回复管家（发送到管家会话）；待办新增 form 字段
 - **v0.8.1**：设置管家更方便——`/butler-me` 斜杠命令 + 面板头部「设为管家」按钮
-- **v0.8.0**：worker 回报模式——执行结束不再提醒 agent 自己登记，而是把【worker 回报】发给管家会话，由管家统一决定登记/通知/忽略；新增「将当前会话设为管家」命令；skill 2.0.0 定义管家/worker 分工与简报模板
-- **v0.7.2**：会话动态加说明行（显示运行中/近 7 天中断失败的会话）；最近完成显示「4/总数」而非只显示 4
+- **v0.8.0**：worker 回报模式——执行结束把【worker 回报】发给管家会话，由管家统一决定登记/通知/忽略；新增「将当前会话设为管家」命令；skill 2.0.0 定义管家/worker 分工与简报模板
+- **v0.7.2**：会话动态加说明行（显示运行中/近 7 天中断失败的会话）；最近完成显示「4/总数」
 - **v0.7.1**：详情弹窗的产出物链接改为直观展示——accent 色链接名 + 完整 URL + ↗，整行可点击直接打开
 - **v0.7.0**：待办可关联产出物（PR、文档、任意 URL）——`butler_add`/`butler_update` 新增 `links` 参数，列表显示链接数，详情弹窗可逐个打开；巡检 digest 也支持 links
 - **v0.6.6**：忽略点击后立即从会话动态与「需关注」计数移除，不再等下一次重扫
 - **v0.6.5**：会话动态「需关注」支持忽略——点击忽略后不再提示，该会话有新活动时自动重新出现
-- **v0.6.4**：详情弹窗排版优化——detail 卡片改为内容自适应高度（不再撑满弹窗）、外层滚动、补充创建/更新时间，来源会话行放入滚动区
-- **v0.6.3**：用户可见文案 待办 → 待验收；面向 agent 的 skill/工具描述改为「用户的清单，你只是维护者」视角（skill 1.5.0），避免 agent 把看板当成自己的工作队列
+- **v0.6.4**：详情弹窗排版优化——detail 卡片内容自适应高度、外层滚动、补充创建/更新时间，来源会话行放入滚动区
+- **v0.6.3**：用户可见文案 待办 → 待验收；面向 agent 的 skill/工具描述改为「用户的清单，你只是维护者」视角（skill 1.5.0）
 - **v0.6.2**：明确「待办是用户的事」——agent 自己完成工作不得关闭待办；只要仍有用户动作（PR 待合并、结论待确认、方案待决定）就保持未完成并更新 detail（skill 1.4.0 + 工具描述同步）
-- **v0.6.1**：新增 `butler_digest` 诊断工具（强制读取巡检结果并返回 home/read/parsed/items/added/updated/error），面板聚焦时强制读取，读取节流降为 60 秒
-- **v0.6.0**：早间巡检 + 完成历史——① 插件自动注册 `butler-morning-digest` automation（每天 9:00，整理近 7 天会话并写 `~/.butler/digest.json`），插件读取后并入看板；② 完成区「历史」按钮，按日期分组查看全部已完成待办
+- **v0.6.1**：新增 `butler_digest` 诊断工具；面板聚焦时强制读取巡检结果，读取节流降为 60 秒
+- **v0.6.0**：早间巡检 + 完成历史——插件自动注册 `butler-morning-digest` automation（每天 9:00 整理近 7 天会话并写 `~/.butler/digest.json`），读取后并入看板；完成区「历史」按钮按日期分组查看全部已完成待办
 - **v0.5.15**：详情弹窗的标题与 detail 显式开启 `wrap`，长文本自动换行
-- **v0.5.14**：待办详情改为对话框弹出（点击待办行）——完整标题、多行 detail（可滚动）、来源会话跳转、完成/恢复、删除、关闭；不再在列表内联展开
-- **v0.5.13**：待办行可点击展开详情——标题区域点击切换 ▸/▾，展开后显示完整标题与 detail（多行），不再被截断
-- **v0.5.12**：butler_update 也支持自动关联——原待办没有关联会话时，默认关联到调用方会话（显式 session_id 优先）
-- **v0.5.11**：butler_add 默认把新待办关联到发起调用的会话（session_id 可显式覆盖），不再产生「未关联会话」
-- **v0.5.10**：明确看板是「用户的待办清单」而非 agent 内部 todo（提醒文案/工具描述/skill 1.3.0 同步）；提醒默认必须登记，只有无新结论的确认/寒暄才允许「无需登记」
-- **v0.5.9**：执行结束提醒改为注入给 agent（向会话发送提醒消息让它补登记待办），不再弹 toast 给用户；10 分钟冷却 + 提醒触发的那次执行不重复提醒，防循环
-- **v0.5.8**：执行结束提醒不再要求「写操作」——只要本次执行用过工具（含只读调查）且没调用 butler_* 写工具就提醒；skill 1.2.0：调查类结论也要登记待确认
-- **v0.5.7**：执行结束检查 hook——订阅 `session.execution.*` / `session.tool.input.*` 事件，当一次执行有写操作（非只读工具）但没有调用 butler_* 写工具时弹出提醒（仅对 Rune 中打开的会话）；命令可关闭提醒
+- **v0.5.14**：待办详情改为对话框弹出（点击待办行）——完整标题、多行 detail（可滚动）、来源会话跳转、完成/恢复、删除、关闭
+- **v0.5.13**：待办行可点击展开详情——标题区域点击切换 ▸/▾，展开后显示完整标题与 detail（多行）
+- **v0.5.12**：`butler_update` 也支持自动关联——原待办没有关联会话时，默认关联到调用方会话（显式 session_id 优先）
+- **v0.5.11**：`butler_add` 默认把新待办关联到发起调用的会话（session_id 可显式覆盖），不再产生「未关联会话」
+- **v0.5.10**：明确看板是「用户的待办清单」而非 agent 内部 todo（文案/工具描述/skill 1.3.0 同步）；提醒默认必须登记，只有无新结论的确认/寒暄才允许跳过
+- **v0.5.9**：执行结束提醒改为注入给 agent（向会话发送提醒消息让它补登记待办），不再弹 toast 给用户；10 分钟冷却 + 防循环
+- **v0.5.8**：执行结束提醒不再要求「写操作」——只要本次执行用过工具（含只读调查）且没调用 `butler_*` 写工具就提醒；skill 1.2.0：调查类结论也要登记待确认
+- **v0.5.7**：执行结束检查 hook——订阅 `session.execution.*` / `session.tool.input.*` 事件，一次执行有工具调用但没有调用 `butler_*` 写工具时弹出提醒（仅对 Rune 中打开的会话）；命令可关闭提醒
 - **v0.5.6**：会话组内已完成条目默认收起（组内「N 已完成」可展开），只显示未完成待办
 - **v0.5.5**：会话分组下「已清空的会话」（无未完成待办）默认收起，底部可展开/收起
 - **v0.5.4**：会话动态的时间改用真实活动时间（idle/busy），不再被重命名等元数据变更刷新的 updated 误导
 - **v0.5.3**：待办按更新时间倒序；扫描时间显示绝对时刻；面板可见时每分钟心跳刷新（数据过期自动重扫、相对时间自动更新），切换会话时 TTL 外补扫
 - **v0.5.2**：修复已完成待办行渲染崩溃（`weight: "normal"` 不是合法值，改为 `regular`）
-- **v0.5.1**：待办生命周期——新增 `butler_remove` 工具、完成区「清除全部」与单条删除按钮；skill 升级到 1.1.0：完成工作后自动登记「待确认」待办，用户确认后自动清除，过期 done 条目主动清理
+- **v0.5.1**：待办生命周期——新增 `butler_remove` 工具、完成区「清除全部」与单条删除按钮；skill 1.1.0：完成工作后自动登记「待确认」待办，用户确认后自动清除，过期 done 条目主动清理
 - **v0.5.0**：待办与会话分离展示——待办清单支持「按会话分组」视图（默认）：同一会话下的多条待办归为一组，组头显示会话标题、仓库、条数与跳转按钮；可切换回「按优先级分组」
-- **v0.4.0**：工作台统计升级——KPI 卡片（待办/P0/运行中/需关注，带副标题与语义色）、完成进度卡（完成率进度条 + 今日完成）、优先级分布卡（分段条 + 图例）、近 7 日完成柱状图；宽面板下三张分析卡并排
-- **v0.2.6**：全局跟随——面板 tab 按会话存储，开启「跟随」后通过 Sessions.RoutedChanged 在路由到的会话里自动打开管家（可随时关闭）；面板头部与命令均可切换
-- **v0.2.5**：修复跳转错服务器——按 session id 在会话缓存（Sessions.List({server:"*"})）反查 serverId，优先于标签页推断；面板上下文改用 Sessions.Routed()；butler_add/butler_update 关联会话时自动解析 server
-- **v0.2.4**：待办行整体可点击跳转关联会话；butler_update 支持 session_id 关联来源会话；openSession 加 server 回退与失败提示
-- **v0.2.3**：修复 butler_scan 崩溃（scan 分支误置于 findTodo 之后）
-- **v0.2.2**：运行中判定改用 time.busy > time.idle（实测验证：运行中会话 busy 晚于 idle），Rune 缓存仅作补充信号
-- **v0.2.1**：修复"运行中"恒为 0 的 bug——API 的 outcome 是上一轮结果，运行中会话改由 Rune 本地
-  会话缓存（busy/status）判定；统计卡片顶部加语义色条
-- **v0.2.0**：仪表盘化重设计——顶部统计卡片（待办/P0/运行中/需关注）、宽屏双栏布局（左待办右动态）、
-  优先级色条、卡片式分区、完成区独立卡片；扫描降噪：无 outcome 的旧会话只在 3 天内进入"需关注"，
-  各列表限流（运行中 10 / 需关注 8 / 完成 4）
+- **v0.4.0**：工作台统计升级——KPI 卡片、完成进度卡、优先级分布卡、近 7 日完成柱状图；宽面板下三张分析卡并排
+- **v0.3.0**：安装时自动注册 butler skill（经一次性 automation 写入服务器的 skills 目录，带版本守卫与旧任务清理；命令可手动重同步）
+- **v0.2.6**：全局跟随——面板 tab 按会话存储，开启「跟随」后通过 `Sessions.RoutedChanged` 在路由到的会话里自动打开管家；面板头部与命令均可切换
+- **v0.2.5**：修复跳转错服务器——按 session id 在会话缓存反查 serverId，优先于标签页推断；`butler_add`/`butler_update` 关联会话时自动解析 server
+- **v0.2.4**：待办行整体可点击跳转关联会话；`butler_update` 支持 session_id 关联来源会话；openSession 加 server 回退与失败提示
+- **v0.2.3**：修复 `butler_scan` 崩溃（scan 分支误置于 findTodo 之后）
+- **v0.2.2**：运行中判定改用 `time.busy > time.idle`（实测验证），Rune 缓存仅作补充信号
+- **v0.2.1**：修复「运行中」恒为 0 的 bug——API 的 outcome 是上一轮结果，运行中会话改由 Rune 本地会话缓存判定；统计卡片顶部加语义色条
+- **v0.2.0**：仪表盘化重设计——顶部统计卡片、宽屏双栏布局、优先级色条、卡片式分区、完成区独立卡片；扫描降噪与各列表限流
 - **v0.1.0**：首版——待办清单、会话扫描、MCP 工具
