@@ -1,0 +1,2034 @@
+const plugin = require("@opencode/plugin");
+const ui = require("@opencode/ui");
+const { STATUSES, STATUS_LABEL, STATUS_COLOR, STATUS_ORDER, TERMINAL_OUTCOMES, newTodo, patchTodo, isOpen, statusOf, parsePriority, relTime, clockTime, dateStamp, repoOf, normalizeLinks } = require("./model");
+const { registerButlerTools } = require("./tools");
+const { SKILL_VERSION, utf8ToBase64, installCommand } = require("./skill");
+const { AGENT_VERSION, AGENT_NAME, installCommand: agentInstallCommand } = require("./agent");
+
+const version = "0.16.0";
+const SCAN_TTL_MS = 60 * 1000;
+const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
+const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+const UNKNOWN_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
+const MAX_ATTENTION = 8;
+const MAX_RUNNING = 10;
+const MAX_DONE = 4;
+// 已完成条目的附件保留 30 天，之后自动清理；全局容量上限 500MB（只从已完成条目里回收）
+const ATTACH_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const ATTACH_MAX_TOTAL_MB = 500;
+
+module.exports = plugin.defineWindow((ctx) => {
+    const { Layout, Server, Sessions, System, Tabs, Toast, Dialog, Process, App, Workspace, Http, Models } = ctx.services;
+    const { Store } = ctx.services;
+    const todos = Store.Value("butler-todos", { items: [] });
+    const pinned = Store.Value("butler-pinned", true);
+    const skillVersion = Store.Value("butler-skill-version", "");
+    const agentVersion = Store.Value("butler-agent-version", "");
+    const groupMode = Store.Value("butler-group-v2", "project");
+    const watchExec = Store.Value("butler-watch-exec", true);
+    const digestAuto = Store.Value("butler-digest-auto", true);
+    const digestAt = Store.Value("butler-digest-at", 0);
+    const acks = Store.Value("butler-acks", {});
+    const butlerSession = Store.Value("butler-session", null);
+    // 管家豁免：这些会话的消息与回报不再转发给管家
+    const exempt = Store.Value("butler-exempt", {});
+    // 派活新建会话时使用的默认模型（provider/model），空 = 服务器默认
+    const modelPref = Store.Value("butler-model", "");
+    const changed = ctx.CreateSignal();
+    const scanChanged = ctx.CreateSignal();
+    const entry = ctx.CreateEditor();
+    entry.Changed.Connect(() => changed.Fire());
+
+    let lastScan = null;
+    let scanning = false;
+    let showCleared = false;
+    const clearedToggled = ctx.CreateSignal();
+    const expandedDone = new Set();
+    const doneToggled = ctx.CreateSignal();
+
+    function state() {
+        const value = todos.Get();
+        return Array.isArray(value?.items) ? value : { items: [] };
+    }
+
+    function serverKey() {
+        try {
+            const routed = Sessions.Routed();
+            if (routed?.serverId) return routed.serverId;
+        } catch (error) {
+            // Routed 不可用时回退到标签页
+        }
+        try {
+            const tabs = Tabs.List();
+            return tabs.length ? tabs[0].server : undefined;
+        } catch (error) {
+            return undefined;
+        }
+    }
+
+    async function request(method, path, body, timeout, server) {
+        const key = server || serverKey();
+        const options = { timeout: timeout || 15 };
+        if (key) options.server = key;
+        const response = await Server.RequestAsync(method, path, body, options);
+        if (!response.ok) throw new Error(response.error || `Server request failed (${response.status}).`);
+        return response.json?.data ?? response.json;
+    }
+
+    // 通过一次性 automation（shell action）把 butler skill 写入服务器的 agent skills 目录。
+    // 服务器端没有 skill 安装 API，且 fs/write 只接受 octet-stream，所以走 automation。
+    const SYNC_AUTOMATION = "butler-skill-sync";
+    let syncingSkill = false;
+
+    async function syncSkill(session) {
+        if (syncingSkill || skillVersion.Get() === SKILL_VERSION) return;
+        const target = session || Sessions.Routed();
+        if (!target?.id || !target?.serverId) return;
+        syncingSkill = true;
+        try {
+            const existing = await request("GET", "/api/experimental/automation", undefined, 15, target.serverId);
+            const list = Array.isArray(existing) ? existing : [];
+            for (const item of list.filter((a) => a.name === SYNC_AUTOMATION)) {
+                await request("DELETE", `/api/experimental/automation/${Server.EncodeUri(item.id)}`, undefined, 15, target.serverId);
+            }
+            await request("POST", "/api/experimental/automation", {
+                sessionID: target.id,
+                name: SYNC_AUTOMATION,
+                trigger: { type: "at", at: "in 1 minute" },
+                action: { type: "shell", command: installCommand() },
+            }, 15, target.serverId);
+            skillVersion.Set(SKILL_VERSION);
+            Toast?.Info?.("管家 skill 已注册", "约 1 分钟后同步到服务器");
+        } catch (error) {
+            // 静默失败：下个会话路由时自动重试，也可用命令手动同步
+        } finally {
+            syncingSkill = false;
+        }
+    }
+
+    // 通过一次性 automation（shell action）把 butler agent 定义写入服务器的 agent 目录。
+    const SYNC_AGENT_AUTOMATION = "butler-agent-sync";
+    let syncingAgent = false;
+
+    async function syncAgent(session) {
+        if (syncingAgent || agentVersion.Get() === AGENT_VERSION) return;
+        const target = session || Sessions.Routed();
+        if (!target?.id || !target?.serverId) return;
+        syncingAgent = true;
+        try {
+            const existing = await request("GET", "/api/experimental/automation", undefined, 15, target.serverId);
+            const list = Array.isArray(existing) ? existing : [];
+            for (const item of list.filter((a) => a.name === SYNC_AGENT_AUTOMATION)) {
+                await request("DELETE", `/api/experimental/automation/${Server.EncodeUri(item.id)}`, undefined, 15, target.serverId);
+            }
+            await request("POST", "/api/experimental/automation", {
+                sessionID: target.id,
+                name: SYNC_AGENT_AUTOMATION,
+                trigger: { type: "at", at: "in 1 minute" },
+                action: { type: "shell", command: agentInstallCommand() },
+            }, 15, target.serverId);
+            agentVersion.Set(AGENT_VERSION);
+            Toast?.Info?.("管家 agent 已注册", "约 1 分钟后同步；之后运行命令「重载服务器配置」生效");
+        } catch (error) {
+            // 静默失败：下个会话路由时自动重试，也可用命令手动同步
+        } finally {
+            syncingAgent = false;
+        }
+    }
+
+    // 把默认模型同步到服务器的 ~/.butler/config.json（butler CLI 读取它作为 spawn 默认模型）
+    async function syncModelToServer(value) {
+        const target = Sessions.Routed();
+        if (!target?.id || !target?.serverId) return;
+        const json = JSON.stringify({ model: value || null }, null, 2);
+        const command = `mkdir -p "$HOME/.butler" && echo '${utf8ToBase64(json)}' | base64 -d > "$HOME/.butler/config.json"`;
+        try {
+            const existing = await request("GET", "/api/experimental/automation", undefined, 15, target.serverId);
+            for (const item of (Array.isArray(existing) ? existing : []).filter((a) => a.name === "butler-model-sync")) {
+                await request("DELETE", `/api/experimental/automation/${Server.EncodeUri(item.id)}`, undefined, 15, target.serverId);
+            }
+            await request("POST", "/api/experimental/automation", {
+                sessionID: target.id,
+                name: "butler-model-sync",
+                trigger: { type: "at", at: "in 1 minute" },
+                action: { type: "shell", command },
+            }, 15, target.serverId);
+            Toast?.Info?.("模型设置已保存", "约 1 分钟后同步到服务器（butler spawn 使用）");
+        } catch (error) {
+            Toast?.Error?.("模型设置同步失败", String(error?.message || error));
+        }
+    }
+
+    function summarizeSession(session) {
+        const t = session.time || {};
+        // updated 会被重命名等元数据变更刷新，用 idle/busy 作为真实活动时间
+        const activity = Math.max(t.idle ?? 0, t.busy ?? 0) || (t.updated ?? 0);
+        return {
+            id: session.id,
+            title: session.title || "(untitled)",
+            directory: session.location?.directory || "",
+            outcome: session.outcome || null,
+            updated: activity,
+        };
+    }
+
+    async function scan() {
+        if (scanning) return lastScan;
+        scanning = true;
+        try {
+            const sessions = await request("GET", "/api/session?limit=80", undefined, 20);
+            const list = Array.isArray(sessions) ? sessions : [];
+            const now = Date.now();
+            const busyIds = new Set();
+            try {
+                for (const cached of Sessions.List({ server: "*" })) {
+                    if (cached?.busy || cached?.status === "busy") busyIds.add(cached.id);
+                }
+            } catch (error) {
+                // 缓存不可用时退回 outcome 推断
+            }
+            const running = [];
+            const seen = new Set();
+            const attention = [];
+            for (const session of list) {
+                const summary = summarizeSession(session);
+                if (!summary.id || seen.has(summary.id)) continue;
+                seen.add(summary.id);
+                const terminal = TERMINAL_OUTCOMES.includes(summary.outcome);
+                const t = session.time || {};
+                const busyNow = typeof t.busy === "number" && typeof t.idle === "number"
+                    ? t.busy > t.idle
+                    : busyIds.has(summary.id);
+                if (busyNow || busyIds.has(summary.id)
+                    || (!terminal && now - summary.updated < RUNNING_WINDOW_MS)) {
+                    running.push(summary);
+                    continue;
+                }
+                const acked = (acks.Get()?.[summary.id] ?? 0) >= summary.updated;
+                if (!acked && !terminal && now - summary.updated < UNKNOWN_WINDOW_MS) attention.push({ ...summary, outcome: "unknown" });
+                else if (!acked && terminal && (summary.outcome === "interrupted" || summary.outcome === "failed")
+                    && now - summary.updated < ATTENTION_WINDOW_MS) {
+                    attention.push(summary);
+                }
+            }
+            const byRecent = (a, b) => b.updated - a.updated;
+            lastScan = {
+                at: now,
+                server: serverKey(),
+                running: running.sort(byRecent).slice(0, MAX_RUNNING),
+                attention: attention.sort(byRecent).slice(0, MAX_ATTENTION),
+            };
+        } catch (error) {
+            lastScan = { at: Date.now(), server: serverKey(), error: error.message, running: [], attention: [] };
+        } finally {
+            scanning = false;
+            scanChanged.Fire();
+        }
+        return lastScan;
+    }
+
+    function resolveServer(sessionId, preferred) {
+        if (preferred) return preferred;
+        try {
+            const match = Sessions.List({ server: "*" }).find((item) => item.id === sessionId);
+            if (match?.serverId) return match.serverId;
+        } catch (error) {
+            // 缓存不可用时回退到当前标签页的 server
+        }
+        return serverKey();
+    }
+
+    // ---- 早间巡检：automation 在服务器端生成 ~/.butler/digest.json，插件读取后并入看板 ----
+    const DIGEST_AUTOMATION = "butler-morning-digest";
+    const DIGEST_PROMPT = [
+        "【管家早间巡检 · 无人值守，不要提问，不要等待确认】",
+        "任务：整理最近 7 天的 OpenCode 会话，把结果写入 ~/.butler/digest.json（先 mkdir -p ~/.butler）。",
+        "约束：只允许写这个文件。不要改代码、不要 git 操作、不要发消息、不要动其它文件。",
+        "",
+        "数据源：",
+        "- 会话列表：opencode api get \"/api/session?limit=100\"（含 id、title、location.directory、outcome、time）",
+        "- 消息内容：本机数据库 ~/.local/share/opencode/opencode.db 的 session_message 表（文本在 data 的 text 字段），可用 python3 sqlite3 查询。",
+        "",
+        "步骤：",
+        "1. 列出最近 7 天有活动的会话（id、标题、目录、最后活动时间、outcome）。",
+        "2. 每个会话读最近 3-5 条消息，判断：进行中 / 已完成 / 被中断 / 失败，并写一句话结论。",
+        "3. 只挑「需要用户确认或处理」的事项：被中断或失败、有结论待确认、有待合并 PR、长时间无进展的运行中会话。最多 10 条。",
+        "4. 写 JSON（UTF-8、无注释）：",
+        "{\"generatedAt\":\"<ISO 时间>\",\"items\":[{\"key\":\"<稳定标识，同一件事每天保持一致>\",\"title\":\"<短标题>\",\"priority\":\"P0|P1|P2\",\"detail\":\"<一句话结论 + 用户需要做什么>\",\"sessionId\":\"ses_...\",\"links\":[\"<可选：待处理 PR / 文档 URL>\"]}]}",
+        "5. 完成后回复：一句摘要 + items 数量。",
+    ].join("\n");
+
+    let homeDir = null;
+    let digestCheckedAt = 0;
+    let digestRegisteredFor = null;
+
+    async function resolveHome() {
+        if (homeDir) return homeDir;
+        try {
+            const docs = await request("GET", "/api/config", undefined, 10);
+            const list = Array.isArray(docs) ? docs : [docs];
+            const doc = list.find((item) => typeof item?.path === "string" && /opencode\.jsonc?$/.test(item.path)) || list[0];
+            const parts = String(doc?.path || "").split("/").filter(Boolean);
+            const configIndex = parts.lastIndexOf(".config");
+            if (configIndex > 0) homeDir = `/${parts.slice(0, configIndex).join("/")}`;
+        } catch (error) {
+            // 拿不到配置路径时放弃本轮
+        }
+        return homeDir;
+    }
+
+    async function requestText(path, timeout, directory) {
+        const options = { timeout: timeout || 10 };
+        const key = serverKey();
+        if (key) options.server = key;
+        if (directory) options.directory = directory;
+        const response = await Server.RequestAsync("GET", path, undefined, options);
+        if (!response.ok) throw new Error(response.error || `Server request failed (${response.status}).`);
+        return response.text;
+    }
+
+    async function ingestDigest(force) {
+        const result = { home: null, read: false, parsed: false, items: 0, added: 0, updated: 0, error: null };
+        if (!force && Date.now() - digestCheckedAt < 60 * 1000) { result.error = "throttled"; return result; }
+        digestCheckedAt = Date.now();
+        const home = await resolveHome();
+        result.home = home;
+        if (!home) { result.error = "home-unresolved"; return result; }
+        let text;
+        try {
+            text = await requestText("/api/fs/read/.butler/digest.json", 10, home);
+            result.read = true;
+        } catch (error) {
+            result.error = `read: ${error.message}`;
+            return result;
+        }
+        let digest;
+        try {
+            digest = JSON.parse(text);
+            result.parsed = true;
+        } catch (error) {
+            result.error = `parse: ${error.message}`;
+            return result;
+        }
+        const incoming = Array.isArray(digest?.items) ? digest.items : [];
+        result.items = incoming.length;
+        const stamp = digest?.generatedAt ? (Date.parse(digest.generatedAt) || Date.now()) : Date.now();
+        if (stamp > digestAt.Get()) digestAt.Set(stamp);
+        const current = state().items;
+        const byKey = new Map(current.filter((todo) => todo.digestKey).map((todo) => [todo.digestKey, todo]));
+        let next = current;
+        let dirty = false;
+        for (const item of incoming) {
+            if (!item?.title) continue;
+            const key = `digest:${item.key || item.title}`;
+            const existing = byKey.get(key);
+            if (existing) {
+                const nextLinks = item.links !== undefined ? normalizeLinks(item.links) : existing.links;
+                const linksChanged = JSON.stringify(nextLinks || []) !== JSON.stringify(existing.links || []);
+                if (!existing.doneAt && (existing.title !== item.title
+                    || existing.detail !== (item.detail || "")
+                    || existing.priority !== (item.priority || existing.priority)
+                    || linksChanged)) {
+                    next = next.map((todo) => (todo.id === existing.id ? patchTodo(todo, {
+                        title: item.title, priority: item.priority, detail: item.detail || "", links: nextLinks,
+                    }) : todo));
+                    result.updated += 1;
+                    dirty = true;
+                }
+                continue;
+            }
+            const todo = newTodo({
+                id: System.RandomId(), title: item.title, priority: item.priority,
+                detail: item.detail || "", links: item.links, source: "digest",
+                session: item.sessionId ? { id: item.sessionId, server: serverKey() } : null,
+            });
+            todo.digestKey = key;
+            next = [...next, todo];
+            result.added += 1;
+            dirty = true;
+        }
+        if (dirty) {
+            todos.Set({ items: next });
+            changed.Fire();
+        }
+        return result;
+    }
+
+    async function ensureDigestAutomation(session) {
+        if (!digestAuto.Get()) return;
+        const target = session || Sessions.Routed();
+        if (!target?.id) return;
+        const server = target.serverId || serverKey();
+        const stamp = `${server}:${target.id}`;
+        if (digestRegisteredFor === stamp) return;
+        digestRegisteredFor = stamp;
+        try {
+            const existing = await request("GET", "/api/experimental/automation", undefined, 10, server);
+            if ((Array.isArray(existing) ? existing : []).some((item) => item.name === DIGEST_AUTOMATION)) return;
+            await request("POST", "/api/experimental/automation", {
+                sessionID: target.id,
+                name: DIGEST_AUTOMATION,
+                trigger: { type: "cron", cron: "0 9 * * *", tz: "Asia/Shanghai" },
+                action: { type: "prompt", prompt: DIGEST_PROMPT, to: { session: target.id } },
+            }, 10, server);
+        } catch (error) {
+            digestRegisteredFor = null; // 下个路由变化再试
+        }
+    }
+
+    // 执行结束回报：worker 会话结束时把结果汇报给管家会话，由管家统一决定登记/通知
+    const execState = new Map();
+    const BUTLER_WRITE = /butler_(add|update|done|remove)/;
+    const REPORT_COOLDOWN_MS = 5 * 60 * 1000;
+    const lastReport = new Map();
+
+    function execOf(sessionID) {
+        if (!execState.has(sessionID)) execState.set(sessionID, { butler: false, tools: [] });
+        return execState.get(sessionID);
+    }
+
+    function markButlerCall(sessionID) {
+        if (sessionID) execOf(sessionID).butler = true;
+    }
+
+    // worker 是否值得回报：Rune 中打开的会话，或在 ~/.butler/jobs.json 登记的 worker
+    let jobsCache = { at: 0, ids: new Set() };
+    async function watchedSession(sessionID) {
+        if (Sessions.Open().some((item) => item.id === sessionID)) return true;
+        if (Date.now() - jobsCache.at > 60 * 1000) {
+            jobsCache = { at: Date.now(), ids: new Set() };
+            try {
+                const home = await resolveHome();
+                if (home) {
+                    const text = await requestText("/api/fs/read/.butler/jobs.json", 5, home);
+                    const jobs = JSON.parse(text);
+                    for (const job of Array.isArray(jobs?.jobs) ? jobs.jobs : []) {
+                        const id = job?.session?.id || job?.sessionId;
+                        if (id) jobsCache.ids.add(id);
+                    }
+                }
+            } catch (error) {
+                // 没有登记表时只看 Rune 打开的会话
+            }
+        }
+        return jobsCache.ids.has(sessionID);
+    }
+
+    async function lastAssistantText(sessionID, server) {
+        try {
+            const response = await Server.RequestAsync(
+                "GET", `/api/session/${Server.EncodeUri(sessionID)}/message?type=assistant&order=desc&limit=1`,
+                undefined, { server, timeout: 10 },
+            );
+            if (!response.ok) return "";
+            const messages = response.json?.data ?? response.json;
+            const message = Array.isArray(messages) ? messages[0] : null;
+            const parts = Array.isArray(message?.content) ? message.content : [];
+            return parts.filter((part) => part?.type === "text").map((part) => part.text).join("\n").trim();
+        } catch (error) {
+            return "";
+        }
+    }
+
+    async function lastUserText(sessionID, server) {
+        try {
+            const response = await Server.RequestAsync(
+                "GET", `/api/session/${Server.EncodeUri(sessionID)}/message?type=user&order=desc&limit=1`,
+                undefined, { server, timeout: 10 },
+            );
+            if (!response.ok) return "";
+            const messages = response.json?.data ?? response.json;
+            const message = Array.isArray(messages) ? messages[0] : null;
+            return String(message?.text || "").trim();
+        } catch (error) {
+            return "";
+        }
+    }
+
+    // 子会话（subagent）不是用户，也不是 worker：不通知管家、不回报
+    function isSubagentSession(sessionID) {
+        try {
+            return Boolean(Sessions.Get(sessionID)?.parentId);
+        } catch (error) {
+            return false;
+        }
+    }
+
+    function isExempt(sessionID) {
+        return Boolean(sessionID && exempt.Get()?.[sessionID]);
+    }
+
+    function toggleExempt(sessionID) {
+        if (!sessionID) return;
+        const current = exempt.Get() || {};
+        const next = { ...current };
+        if (next[sessionID]) delete next[sessionID];
+        else next[sessionID] = true;
+        exempt.Set(next);
+        Toast?.Info?.(next[sessionID] ? "已豁免：不再转发给管家" : "已取消豁免：恢复转发", sessionID);
+    }
+
+    // 用户消息也算一种「待判定」事件：通知管家，但明确说明这不是发给它的任务
+    const lastUserNotified = new Map();
+
+    async function notifyButlerUserMessage(butler, sessionID) {
+        if (isSubagentSession(sessionID)) return;
+        const server = butler.server || serverKey();
+        const text = await lastUserText(sessionID, server);
+        if (!text) return;
+        // 看板内部消息（回答/回复）与管家的派活简报不算用户新任务；子会话的注入消息也不是用户发的
+        if (/^【(看板|任务|worker 回报)/.test(text)) return;
+        if (/^You are a subagent spawned by another session/.test(text)) return;
+        if (lastUserNotified.get(sessionID) === text) return;
+        lastUserNotified.set(sessionID, text);
+        const info = Sessions.Get(sessionID);
+        const title = info?.title || sessionID;
+        const repo = repoOf(info?.directory || "");
+        const excerpt = text.length > 500 ? `${text.slice(0, 500)}…` : text;
+        const message = [
+            `【用户消息】用户向会话「${title}」${repo ? `（${repo}）` : ""}发送了一条消息。`,
+            `会话：${sessionID}`,
+            "",
+            "内容（截取）：",
+            excerpt,
+            "",
+            "注意：这是用户发给上面那个会话的消息，不是发给你的，也不是让你执行的任务。",
+            "请判定：这条消息是否需要在看板中跟踪？",
+            "1. 先 butler_list 查看是否已有对应条目，避免重复。",
+            `2. 没有 → butler_add 登记：标题概括用户要什么，detail 写背景与来源会话，project 填 ${repo || "对应项目"}，session_id 关联该会话；会话正在执行就用 status active，还没开始就 planned。`,
+            "3. 已有 → butler_update 更新 detail 或 status，必要时补 links。",
+            "4. 纯闲聊、已有条目完全覆盖、或无需你跟进 → 忽略，不打扰用户。",
+        ].join("\n");
+        try {
+            await Server.RequestAsync("POST", `/api/session/${Server.EncodeUri(butler.id)}/prompt`, { text: message }, { server, timeout: 15 });
+        } catch (error) {
+            // 通知失败时静默
+        }
+    }
+
+    async function reportToButler(butler, sessionID, outcome, tools) {
+        const info = Sessions.Get(sessionID);
+        const title = info?.title || sessionID;
+        const repo = repoOf(info?.directory || "");
+        const shown = tools.slice(0, 6).join(", ") + (tools.length > 6 ? " …" : "");
+        const server = butler.server || serverKey();
+        const [reply, userInput] = await Promise.all([
+            lastAssistantText(sessionID, server),
+            lastUserText(sessionID, server),
+        ]);
+        const excerpt = reply ? (reply.length > 600 ? `…${reply.slice(-600)}` : reply) : "";
+        const userExcerpt = userInput ? (userInput.length > 500 ? `${userInput.slice(0, 500)}…` : userInput) : "";
+        const text = [
+            `【worker 回报】${title}${repo ? ` · ${repo}` : ""} · ${outcome}`,
+            `会话：${sessionID}`,
+            `本轮工具：${tools.length ? `${shown}（${tools.length} 个）` : "无"}`,
+            "",
+            "最近用户输入（截取）：",
+            userExcerpt || "（读取失败，请自行查看会话）",
+            "",
+            excerpt ? "最后回复（截取）：" : "最后回复：读取失败，请自行查看会话。",
+            ...(excerpt ? [excerpt] : []),
+            "",
+            "请按步骤处理，不要跳过：",
+            "1. 查会话：需要更多上下文时，用 `opencode api get \"/api/session/<会话ID>/message?type=user&order=desc&limit=1\"`（用户输入）或 `type=assistant`（回复）读全文，或在 Rune 打开该会话。",
+            "2. 判定：先对照「最近用户输入」检查用户的要求是否都已满足，再提取「结论 / 遗留问题 / 等用户决定的问题」。worker 说「无用户动作」不等于真没有：用户输入里还有未完成的请求（如「重启后要能自动恢复」「帮我确认 X」）→ 必须登记。",
+            "3. 登记或更新看板：",
+            "   - 有等用户决定的问题或未完成的用户请求 → butler_add（标题写问题，detail 写背景和选项，尽量带 form: single/multi/text，links 关联 PR/文档）",
+            "   - 已有对应条目 → butler_update 更新 detail（顺带把状态从 active 改为 review/blocked）",
+            "   - 确实没有新的用户动作 → 忽略，不打扰用户。",
+        ].join("\n");
+        try {
+            await Server.RequestAsync("POST", `/api/session/${Server.EncodeUri(butler.id)}/prompt`, { text }, { server, timeout: 15 });
+        } catch (error) {
+            // 汇报失败时静默
+        }
+    }
+
+    async function onSessionEvent(ev) {
+        const type = ev?.type || "";
+        const sessionID = ev?.data?.sessionID || ev?.data?.session?.id;
+        if (!sessionID) return;
+        const state = execOf(sessionID);
+        if (type === "session.execution.started") {
+            state.butler = false;
+            state.tools = [];
+            // 用户刚发出消息：让管家判定是否需要看板跟踪（明确告知不是发给管家的）
+            const butler = butlerSession.Get();
+            if (watchExec.Get() && butler?.id && butler.id !== sessionID && !isExempt(sessionID)) {
+                void notifyButlerUserMessage(butler, sessionID);
+            }
+        } else if (type === "session.tool.input.started") {
+            const name = String(ev?.data?.name || "");
+            if (BUTLER_WRITE.test(name)) state.butler = true;
+            if (name && state.tools.length < 12) state.tools.push(name);
+            // 管家纪律：不能自己开 subagent 执行任务，派活要用 butler spawn
+            if (/^(subagent|task)$/.test(name) && butlerSession.Get()?.id === sessionID) {
+                Toast?.Error?.("管家不应该执行任务", "请用 butler spawn 派活给 worker，不要开 subagent");
+            }
+        } else if (/^session\.execution\.(succeeded|failed|interrupted)$/.test(type)) {
+            const outcome = type.split(".").pop();
+            const butler = butlerSession.Get();
+            const now = Date.now();
+            const deliver = watchExec.Get() && butler?.id && butler.id !== sessionID
+                && !isExempt(sessionID)
+                && !isSubagentSession(sessionID)
+                && now - (lastReport.get(sessionID) || 0) > REPORT_COOLDOWN_MS
+                && await watchedSession(sessionID);
+            if (deliver) {
+                lastReport.set(sessionID, now);
+                void reportToButler(butler, sessionID, outcome, state.tools);
+            }
+            state.butler = false;
+            state.tools = [];
+        }
+    }
+
+    if (Server.OnEvent) {
+        Server.OnEvent("session.execution.", { server: "*" }).Connect(onSessionEvent);
+        Server.OnEvent("session.tool.input.", { server: "*" }).Connect(onSessionEvent);
+    }
+
+    // 设为管家时，如果服务器上存在但 butler agent，自动切换该会话的 agent（权限更严）
+    async function applyButlerAgent(link) {
+        const server = link.server || serverKey();
+        try {
+            const response = await Server.RequestAsync("GET", "/api/agent", undefined, { server, timeout: 10 });
+            const agents = response?.json?.data ?? response?.json ?? [];
+            if (!Array.isArray(agents) || !agents.some((agent) => agent.id === "butler")) return false;
+            await Server.RequestAsync(
+                "POST", `/api/session/${Server.EncodeUri(link.id)}/agent`,
+                { agent: "butler" }, { server, timeout: 10 },
+            );
+            return true;
+        } catch (error) {
+            return false;
+        }
+    }
+
+    function setButlerSession() {
+        const routed = Sessions.Routed();
+        if (!routed?.id) {
+            Toast?.Info?.("没有打开的会话");
+            return;
+        }
+        const link = { id: routed.id, server: routed.serverId || serverKey() };
+        butlerSession.Set(link);
+        Toast?.Info?.("管家会话已设置", routed.title || routed.id);
+        void applyButlerAgent(link).then((applied) => {
+            if (applied) Toast?.Info?.("已切换管家 agent", "后续消息以 butler agent 执行（权限受限）");
+            else Toast?.Info?.("未切换 agent", "服务器上没有 butler agent，保持当前 agent");
+        });
+    }
+
+    function openSession(link) {
+        if (!link?.id) return;
+        const server = resolveServer(link.id, link.server);
+        try {
+            Tabs.Open({ sessionId: link.id, server, focus: true });
+        } catch (error) {
+            try {
+                Tabs.Open({ sessionId: link.id, focus: true });
+            } catch (error2) {
+                Toast?.Error?.("跳转失败", String(error2.message || error2));
+            }
+        }
+    }
+
+    function addTodo() {
+        const raw = (entry.Text() || "").trim();
+        if (!raw) return;
+        let title = raw;
+        let priority;
+        const parsed = parsePriority(raw);
+        if (parsed) {
+            priority = parsed;
+            title = raw.replace(/^\s*P[012]\b[\s:：|,，-]*/i, "").trim() || raw;
+        }
+        // 手动登记的事项默认是「计划」，自己开始做了再切到进行中
+        const item = newTodo({ id: System.RandomId(), title, priority, source: "manual", status: "planned" });
+        todos.Set({ items: [...state().items, item] });
+        entry.SetText("");
+        changed.Fire();
+    }
+
+    function setStatus(id, status) {
+        todos.Set({ items: state().items.map((item) => (item.id === id ? patchTodo(item, { status }) : item)) });
+        changed.Fire();
+    }
+
+    function toggleDone(id) {
+        const items = state().items;
+        const todo = items.find((item) => item.id === id);
+        if (!todo) return;
+        const next = items.map((item) => (item.id === id
+            ? patchTodo(item, { status: isOpen(item) ? "done" : "review" })
+            : item));
+        todos.Set({ items: next });
+        changed.Fire();
+    }
+
+    // ---- 附件 ----
+    // 文件本体存插件数据目录，看板 Store 只存元数据。
+    // 已完成条目的附件保留 30 天；条目删除时立即清理；全局超限时只回收已完成条目的。
+    function attachmentsSupported() {
+        return Boolean(App?.PluginDataDir && Process?.RunAsync);
+    }
+
+    function attachmentRoot() {
+        try {
+            const base = App?.PluginDataDir?.();
+            return base ? `${base}/attachments` : "";
+        } catch (error) {
+            return "";
+        }
+    }
+
+    async function runSh(script, args, timeout = 20) {
+        try {
+            return await Process.RunAsync({ program: "sh", args: ["-c", script, "_", ...(args || [])], timeout });
+        } catch (error) {
+            return { ok: false, stdout: "", stderr: String(error?.message || error) };
+        }
+    }
+
+    function formatBytes(size) {
+        if (!Number.isFinite(size) || size <= 0) return "";
+        if (size < 1024) return `${size} B`;
+        if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
+        return `${(size / 1024 / 1024).toFixed(1)} MB`;
+    }
+
+    // 文件选择：优先 Rune 官方原生选择器（跨平台、可多选），否则按平台尝试系统命令。
+    // 返回路径数组；取消返回 []；没有可用的选择器返回 null。
+    async function pickFiles() {
+        try {
+            if (Workspace?.PickFileAsync) {
+                const picked = await Workspace.PickFileAsync({});
+                return Array.isArray(picked) ? picked : [];
+            }
+        } catch (error) {
+            // 选择器不可用时回退系统命令
+        }
+        const attempts = [
+            { program: "osascript", args: ["-e", 'POSIX path of (choose file with prompt "选择要添加的文件")'] },
+            { program: "zenity", args: ["--file-selection", "--title=选择要添加的文件"] },
+            { program: "kdialog", args: ["--getopenfilename", ".", "--title", "选择要添加的文件"] },
+        ];
+        for (const attempt of attempts) {
+            try {
+                const result = await Process.RunAsync({ ...attempt, timeout: 600 });
+                if (result?.error) continue; // 该命令不存在，试下一个
+                if (!result?.ok) return []; // 用户取消
+                const picked = String(result.stdout || "").trim();
+                return picked ? [picked] : [];
+            } catch (error) {
+                continue;
+            }
+        }
+        return null;
+    }
+
+    async function pickAndAttach(todo) {
+        const picked = await pickFiles();
+        if (picked === null) {
+            Toast?.Info?.("没有可用的文件选择器", "请手动输入文件路径");
+            attachExpanded.add(todo.id);
+            attachToggled.Fire();
+            return;
+        }
+        for (const path of picked) await attachFile(todo, path);
+    }
+
+    // agent 通过 MCP 传 base64 内容时，落盘到本地附件目录，变成普通本地附件
+    async function materializeAttachment(todoId, attachment) {
+        if (!attachment?.data && !(attachment?.fetch && (attachment?.path || attachment?.url))) return attachment;
+        const root = attachmentRoot();
+        if (!root) throw new Error("附件目录不可用（Rune 版本过旧？）");
+        const name = String(attachment.name || "file").split("/").pop() || "file";
+        const dir = `${root}/${todoId}`;
+        const writeLocal = async (content) => {
+            const result = await Process.RunAsync({
+                program: "sh",
+                args: ["-c", 'mkdir -p "$1" && cat > "$1/$2" && wc -c < "$1/$2"', "_", dir, name],
+                stdin: content,
+            });
+            if (!result?.ok) throw new Error(`附件写入失败：${(result?.stderr || "未知错误").trim().slice(0, 200)}`);
+            const size = parseInt(String(result.stdout || "0").trim(), 10) || 0;
+            return { id: attachment.id, name, path: `${dir}/${name}`, size, mime: attachment.mime, origin: "local", at: Date.now() };
+        };
+        if (attachment.fetch && attachment.url && !attachment.data) {
+            // 走网络下载（临时文件服务或任意 URL），再写到你机器上
+            const response = await Http.FetchAsync({ url: String(attachment.url), timeout: 60 });
+            if (!response?.ok) throw new Error(`下载失败（HTTP ${response?.status ?? "?"}）${response?.error ? `：${response.error}` : ""}`);
+            return writeLocal(String(response.text || ""));
+        }
+        if (attachment.fetch && attachment.path && !attachment.data) {
+            // 从 opencode 服务器读取文件（fs/read 以 home 为根），再写到你机器上
+            const relative = String(attachment.path).replace(/^\.?\//, "");
+            const home = await resolveHome();
+            const content = await requestText(`/api/fs/read/${relative}`, 30, home);
+            return writeLocal(content);
+        }
+        // openssl 在 macOS 与 Linux 都有；printf 避免 base64 尾随换行影响解码
+        const result = await runSh(
+            'mkdir -p "$1" && printf %s "$2" | openssl base64 -d -A > "$1/$3" && wc -c < "$1/$3"',
+            [dir, String(attachment.data), name],
+        );
+        if (!result?.ok) throw new Error(`附件写入失败：${(result?.stderr || "未知错误").trim().slice(0, 200)}`);
+        const size = parseInt(String(result.stdout || "0").trim(), 10) || 0;
+        return {
+            id: attachment.id, name, path: `${dir}/${name}`, size,
+            mime: attachment.mime, origin: "local", at: Date.now(),
+        };
+    }
+
+    // 供 agent 读取本地附件内容（MCP butler_attachment）：仅文本，限大小
+    async function readAttachment(todoId, name, maxBytes = 256 * 1024) {
+        const todo = state().items.find((item) => item.id === todoId);
+        if (!todo) throw new Error(`Unknown todo id: ${todoId}`);
+        const attachment = (todo.attachments || []).find((a) => a.name === name);
+        if (!attachment) throw new Error(`附件不存在：${name}`);
+        if (attachment.origin !== "local" || !attachment.path) throw new Error("这不是本地附件，无法读取内容");
+        if (attachment.expiredAt) throw new Error("附件已被清理");
+        const result = await runSh(
+            'test -f "$1" || { echo "文件不存在" >&2; exit 1; }; s=$(wc -c < "$1"); [ "$s" -le "$2" ] || { echo "too-big:$s" >&2; exit 1; }; cat "$1"',
+            [attachment.path, String(maxBytes)],
+        );
+        if (!result?.ok) {
+            const reason = String(result?.stderr || "").trim();
+            if (reason.startsWith("too-big:")) throw new Error(`附件过大（${reason.slice(8)} 字节，上限 ${maxBytes}）`);
+            throw new Error(reason || "读取失败");
+        }
+        const text = String(result.stdout || "");
+        if (text.includes("\u0000")) throw new Error("二进制附件无法读取，请用「打开」在本地查看");
+        return { name, size: attachment.size ?? text.length, text };
+    }
+
+    async function attachFile(todo, rawPath) {
+        const source = String(rawPath || "").trim();
+        if (!source) {
+            Toast?.Info?.("先填写文件路径");
+            return;
+        }
+        const root = attachmentRoot();
+        if (!root) {
+            Toast?.Error?.("附件目录不可用");
+            return;
+        }
+        const dir = `${root}/${todo.id}`;
+        const result = await runSh(
+            'mkdir -p "$1" && cp "$2" "$1/" && wc -c < "$1/$(basename "$2")" && basename "$2"',
+            [dir, source],
+        );
+        if (!result?.ok) {
+            Toast?.Error?.("导入失败", (result?.stderr || "文件不存在或不可读").trim().slice(0, 200));
+            return;
+        }
+        const lines = String(result.stdout || "").trim().split("\n");
+        const name = lines[lines.length - 1];
+        const size = parseInt(lines[lines.length - 2], 10) || 0;
+        const attachment = {
+            id: System.RandomId(), name, path: `${dir}/${name}`, size,
+            origin: "local", at: Date.now(),
+        };
+        const items = state().items.map((item) => (item.id === todo.id
+            // 同名文件重复导入时替换旧记录
+            ? patchTodo(item, { attachments: [...(item.attachments || []).filter((a) => a.name !== name), attachment] })
+            : item));
+        todos.Set({ items });
+        attachEditor.SetText("");
+        attachExpanded.delete(todo.id);
+        attachToggled.Fire();
+        changed.Fire();
+        Toast?.Info?.("已添加附件", name);
+    }
+
+    async function removeAttachment(todo, attachment) {
+        if (attachment.origin === "local" && attachment.path) {
+            await runSh('rm -f "$1"', [attachment.path]);
+        }
+        const items = state().items.map((item) => (item.id === todo.id
+            ? patchTodo(item, { attachments: (item.attachments || []).filter((a) => a.id !== attachment.id) })
+            : item));
+        todos.Set({ items });
+        changed.Fire();
+    }
+
+    function openAttachment(attachment) {
+        if (attachment.origin === "local" && attachment.path && !attachment.expiredAt) {
+            if (!System.OpenPath?.(attachment.path)) System.Reveal?.(attachment.path);
+        } else if (attachment.url) {
+            System.OpenExternal(attachment.url);
+        } else {
+            Toast?.Info?.("该附件只登记了路径", attachment.path || attachment.name);
+        }
+    }
+
+    let lastCleanup = 0;
+
+    async function cleanupAttachments(force) {
+        const root = attachmentRoot();
+        if (!root) return;
+        const nowMs = Date.now();
+        if (!force && nowMs - lastCleanup < 60 * 60 * 1000) return;
+        lastCleanup = nowMs;
+        const items = state().items;
+        const cutoff = nowMs - ATTACH_RETENTION_MS;
+        const next = [];
+        let changedItems = false;
+        for (const item of items) {
+            const hasLocal = (item.attachments || []).some((a) => a.origin === "local" && !a.expiredAt);
+            const expiredByAge = !isOpen(item) && (item.doneAt || item.updatedAt || 0) < cutoff;
+            if (hasLocal && expiredByAge) {
+                await runSh('rm -rf "$1"', [`${root}/${item.id}`]);
+                next.push({
+                    ...item,
+                    attachments: item.attachments.map((a) => (a.origin === "local" && !a.expiredAt ? { ...a, expiredAt: nowMs } : a)),
+                });
+                changedItems = true;
+            } else {
+                next.push(item);
+            }
+        }
+        // 条目已删除的孤儿目录
+        const ids = new Set(items.map((item) => item.id));
+        const listing = await runSh('ls -1 "$1" 2>/dev/null || true', [root]);
+        for (const name of String(listing?.stdout || "").split("\n").map((line) => line.trim()).filter(Boolean)) {
+            if (!ids.has(name)) await runSh('rm -rf "$1"', [`${root}/${name}`]);
+        }
+        // 全局容量：只从已完成条目里按最旧优先回收，未完成条目的附件不动
+        const du = await runSh('du -sk "$1" 2>/dev/null | cut -f1', [root]);
+        let totalKb = parseInt(String(du?.stdout || "0"), 10) || 0;
+        const limitKb = ATTACH_MAX_TOTAL_MB * 1024;
+        if (totalKb > limitKb) {
+            const reclaimable = next
+                .filter((item) => !isOpen(item) && (item.attachments || []).some((a) => a.origin === "local" && !a.expiredAt))
+                .sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0));
+            for (const item of reclaimable) {
+                if (totalKb <= limitKb) break;
+                const size = await runSh('du -sk "$1" 2>/dev/null | cut -f1', [`${root}/${item.id}`]);
+                const kb = parseInt(String(size?.stdout || "0"), 10) || 0;
+                await runSh('rm -rf "$1"', [`${root}/${item.id}`]);
+                totalKb -= kb;
+                const index = next.findIndex((entry) => entry.id === item.id);
+                if (index >= 0) {
+                    next[index] = {
+                        ...next[index],
+                        attachments: next[index].attachments.map((a) => (a.origin === "local" && !a.expiredAt ? { ...a, expiredAt: nowMs } : a)),
+                    };
+                    changedItems = true;
+                }
+            }
+        }
+        if (changedItems) todos.Set({ items: next });
+    }
+
+    function removeTodo(id) {
+        todos.Set({ items: state().items.filter((item) => item.id !== id) });
+        const root = attachmentRoot();
+        if (root) void runSh('rm -rf "$1"', [`${root}/${id}`]);
+        changed.Fire();
+    }
+
+    function toggleCleared() {
+        showCleared = !showCleared;
+        clearedToggled.Fire();
+    }
+
+    function toggleGroupDone(key) {
+        if (expandedDone.has(key)) expandedDone.delete(key);
+        else expandedDone.add(key);
+        doneToggled.Fire();
+    }
+
+    function groupBlock(group) {
+        const groupOpen = group.items.filter(isOpen).sort(byStatus);
+        const groupDone = group.items.filter((todo) => !isOpen(todo))
+            .sort((a, b) => (b.doneAt ?? 0) - (a.doneAt ?? 0)).slice(0, 5);
+        const lead = group.kind === "status"
+            ? STATUS_COLOR[group.status]
+            : group.openCount ? "accent" : "status-success";
+        const nodes = [
+            ui.row({ key: `grp-${group.key}`, align: "center", gap: 6, w: "full", h: 24, shrink: false }, [
+                bar(lead, 12),
+                ui.text(group.title, { size: 12, weight: "medium", grow: 1, minW: 0, truncate: true }),
+                ...(group.sub ? [ui.text(group.sub, { size: 10, color: "text-weaker", shrink: false })] : []),
+                ui.text(`${group.openCount} 待验收`, { size: 11, color: "text-weaker", tabular: true }),
+                ...(group.doneCount ? [ui.text(`· ${group.doneCount} 完成`, { size: 11, color: "status-success", tabular: true })] : []),
+                ...(group.link ? [
+                    ui.button({
+                        text: isExempt(group.link.id) ? "豁免 ✓" : "豁免",
+                        size: "small", variant: "ghost",
+                        help: "开启后该会话的消息与回报不再转发给管家",
+                        onPress: () => toggleExempt(group.link.id),
+                    }),
+                    ui.button({
+                        text: "打开", size: "small", variant: "ghost",
+                        onPress: () => openSession(group.link),
+                    }),
+                ] : []),
+            ]),
+            ...groupOpen.map((todo) => todoCard(todo, true)),
+        ];
+        if (group.doneCount) {
+            const expanded = expandedDone.has(group.key);
+            nodes.push(ui.row({
+                key: `done-toggle-${group.key}`, align: "center", gap: 6, w: "full", h: 18, shrink: false,
+                cursor: "pointer", onPress: () => toggleGroupDone(group.key),
+            }, [
+                ui.col({ w: 12, shrink: false }),
+                ui.text(expanded ? "▾" : "▸", { size: 9, color: "text-weaker", shrink: false }),
+                ui.text(`${group.doneCount} 已完成`, { size: 10, color: "text-weaker" }),
+                ui.col({ grow: 1 }),
+                ui.text(expanded ? "收起" : "展开", { size: 10, color: "text-weaker" }),
+            ]));
+            if (expanded) for (const todo of groupDone) nodes.push(todoCard(todo, true));
+        }
+        return nodes;
+    }
+
+    function clearDone() {
+        const doneIds = state().items.filter((item) => !isOpen(item)).map((item) => item.id);
+        todos.Set({ items: state().items.filter(isOpen) });
+        const root = attachmentRoot();
+        if (root) for (const id of doneIds) void runSh('rm -rf "$1"', [`${root}/${id}`]);
+        changed.Fire();
+    }
+
+    function bar(color, height) {
+        return ui.col({ w: 3, h: height || 14, fill: color, radius: 2, shrink: false });
+    }
+
+    function sectionHeader(title, count, color) {
+        return ui.row({ key: `sec-${title}`, align: "center", gap: 6, w: "full", h: 22, shrink: false }, [
+            bar(color || "accent", 12),
+            ui.text(title, { size: 12, weight: "medium" }),
+            ui.text(count === undefined ? "" : String(count), { size: 11, color: "text-weaker", tabular: true }),
+        ]);
+    }
+
+    function kpiCard(value, label, color, sub) {
+        const active = color && color !== "text-weak";
+        return ui.col({
+            key: `kpi-${label}`, grow: 1, minW: 0, fill: "bg-weak", radius: 8,
+            border: "border-weak", borderWidth: 1, pad: 10, gap: 2,
+        }, [
+            ui.row({ align: "center", gap: 6, w: "full" }, [
+                ui.col({ w: 3, h: 12, fill: active ? color : "text-weaker", radius: 2, shrink: false }),
+                ui.text(label, { size: 11, color: "text-weak", truncate: true, grow: 1, minW: 0 }),
+            ]),
+            ui.text(String(value), { size: 24, weight: "semibold", tabular: true, color: active ? color : "text" }),
+            ui.text(sub || " ", { size: 10, color: "text-weaker", truncate: true }),
+        ]);
+    }
+
+    function card(key, title, children, color, grow) {
+        return ui.col({
+            key, fill: "bg-weak", radius: 8,
+            border: "border-weak", borderWidth: 1, pad: 10, gap: 6, shrink: false,
+            ...(grow ? { grow: 1, minW: 0 } : { w: "full" }),
+        }, [sectionHeader(title, undefined, color), ...children]);
+    }
+
+    function progressBar(segments) {
+        return ui.row({ align: "center", gap: 2, w: "full", h: 8, radius: 4, clip: true }, segments);
+    }
+
+    function progressCard(doneCount, openCount, doneToday, grow) {
+        const total = doneCount + openCount;
+        const pct = total ? Math.round((doneCount / total) * 100) : 0;
+        const segments = [];
+        if (doneCount) segments.push(ui.col({ grow: doneCount, h: 8, fill: "status-success", shrink: false }));
+        if (openCount) segments.push(ui.col({ grow: openCount, h: 8, fill: "accent", shrink: false }));
+        if (!segments.length) segments.push(ui.col({ grow: 1, h: 8, fill: "border-weak" }));
+        return card("card-progress", "完成进度", [
+            ui.row({ align: "center", gap: 6, w: "full" }, [
+                ui.text(`${pct}%`, { size: 24, weight: "semibold", tabular: true, color: "status-success" }),
+                ui.text("完成率", { size: 11, color: "text-weak", grow: 1, minW: 0 }),
+                ui.text(`${doneCount}/${total}`, { size: 11, color: "text-weaker", tabular: true }),
+            ]),
+            progressBar(segments),
+            ui.text(doneToday ? `今日完成 ${doneToday} 项` : "今日暂无完成", { size: 10, color: "text-weaker" }),
+        ], "status-success", grow);
+    }
+
+    function statusCard(allItems, grow) {
+        const counts = STATUSES.map((status) => ({ status, n: allItems.filter((todo) => statusOf(todo) === status).length }));
+        const segments = [];
+        for (const { status, n } of counts) {
+            if (n) segments.push(ui.col({ grow: n, h: 8, fill: STATUS_COLOR[status], shrink: false }));
+        }
+        if (!segments.length) segments.push(ui.col({ grow: 1, h: 8, fill: "border-weak" }));
+        return card("card-status", "状态分布", [
+            progressBar(segments),
+            ui.row({ align: "center", gap: 10, w: "full", wrap: true }, counts.map(({ status, n }) =>
+                ui.row({ key: `legend-${status}`, align: "center", gap: 4, shrink: false }, [
+                    ui.col({ w: 6, h: 6, fill: STATUS_COLOR[status], radius: 3, shrink: false }),
+                    ui.text(`${STATUS_LABEL[status]} ${n}`, { size: 11, color: n ? "text" : "text-weaker", tabular: true }),
+                ]))),
+        ], "accent", grow);
+    }
+
+    function weekCard(items, grow) {
+        const base = new Date();
+        base.setHours(0, 0, 0, 0);
+        const weekNames = ["日", "一", "二", "三", "四", "五", "六"];
+        const days = [];
+        for (let i = 6; i >= 0; i--) {
+            const start = base.getTime() - i * 86400000;
+            const end = start + 86400000;
+            const doneN = items.filter((todo) => todo.doneAt && todo.doneAt >= start && todo.doneAt < end).length;
+            days.push({ label: weekNames[new Date(start).getDay()], done: doneN });
+        }
+        const max = Math.max(1, ...days.map((day) => day.done));
+        const bars = days.map((day, index) => ui.col({ key: `day-${index}`, grow: 1, minW: 0, gap: 2, align: "center" }, [
+            ui.text(day.done ? String(day.done) : " ", { size: 9, color: "text-weaker", tabular: true }),
+            ui.col({
+                w: "full", h: Math.max(2, Math.round((day.done / max) * 28)),
+                fill: day.done ? "status-success" : "border-weak", radius: 3, shrink: false,
+            }),
+            ui.text(day.label, { size: 9, color: "text-weaker" }),
+        ]));
+        return card("card-week", "近 7 日完成", [
+            ui.row({ key: "week-bars", align: "end", gap: 4, w: "full", h: 48 }, bars),
+        ], "status-success", grow);
+    }
+
+    // 卡片式待办：状态徽标 + 标题 + 详情摘要 + 项目/会话/时间
+    function statusBadge(todo) {
+        const status = statusOf(todo);
+        return ui.row({ key: `badge-${todo.id}`, align: "center", gap: 4, shrink: false }, [
+            ui.col({ w: 6, h: 6, fill: STATUS_COLOR[status], radius: 3, shrink: false }),
+            ui.text(STATUS_LABEL[status], { size: 10, color: STATUS_COLOR[status], weight: "medium", shrink: false }),
+        ]);
+    }
+
+    function todoCard(todo, indent = false) {
+        const status = statusOf(todo);
+        const color = STATUS_COLOR[status] || "text-weak";
+        const open = isOpen(todo);
+        const project = projectOf(todo);
+        const pendingForm = todo.form && !todo.form.answer?.at;
+        return ui.col({
+            key: `todo-${todo.id}`, w: "full", gap: 4, pad: 8, radius: 8,
+            fill: "bg-weak", border: "border-weak", borderWidth: 1, shrink: false,
+            ...(indent ? { ml: 12 } : {}),
+            cursor: "pointer", onPress: () => Dialog.Open("todo-detail", { todoId: todo.id }),
+        }, [
+            ui.row({ align: "center", gap: 8, w: "full" }, [
+                statusBadge(todo),
+                ui.col({ grow: 1 }),
+                ...(pendingForm ? [ui.text("待回答", { size: 10, color: "status-warning", shrink: false })] : []),
+                ...(todo.links?.length ? [ui.text(`链接 ${todo.links.length}`, { size: 10, color: "text-weaker", shrink: false })] : []),
+                ...(todo.attachments?.length ? [ui.text(`附件 ${todo.attachments.length}`, { size: 10, color: "text-weaker", shrink: false })] : []),
+                ui.text(relTime(todo.updatedAt), { size: 10, color: "text-weaker", tabular: true, shrink: false }),
+            ]),
+            ui.text(todo.title, {
+                size: 12, weight: open ? "medium" : "regular",
+                color: open ? "text" : "text-weaker", wrap: true,
+            }),
+            ...(todo.detail ? [ui.text(todo.detail.split("\n")[0], { size: 11, color: "text-weaker", truncate: true })] : []),
+            ui.row({ align: "center", gap: 8, w: "full", h: 14 }, [
+                ui.text(project, { size: 10, color: "text-weaker", shrink: false }),
+                ...(todo.session ? [ui.text(sessionLabel(todo.session)?.title || "", { size: 10, color: "text-weaker", truncate: true, grow: 1, minW: 0 })] : [ui.col({ grow: 1 })]),
+                ...(todo.replies?.length ? [ui.text(`${todo.replies.length} 回复`, { size: 10, color: "text-weaker", shrink: false })] : []),
+            ]),
+        ]);
+    }
+
+    function projectOf(todo) {
+        if (todo.project) return todo.project;
+        const label = todo.session ? sessionLabel(todo.session) : null;
+        return label?.directory ? repoOf(label.directory) : "未关联项目";
+    }
+
+    // 会话是会话、待办是待办：一个会话下可以挂多条待办
+    function sessionLabel(link) {
+        if (!link?.id) return null;
+        try {
+            const cached = Sessions.Get(link.id, link.server)
+                || Sessions.List({ server: "*" }).find((item) => item.id === link.id);
+            if (cached) return { title: cached.title || "(untitled)", directory: cached.directory || "" };
+        } catch (error) {
+            // 缓存不可用时只显示 id
+        }
+        return { title: `${String(link.id).slice(0, 16)}…`, directory: "" };
+    }
+
+    function sessionGroups(allItems) {
+        const groups = new Map();
+        for (const todo of allItems) {
+            const key = todo.session?.id || "none";
+            if (!groups.has(key)) groups.set(key, { key, kind: "session", link: todo.session || null, items: [] });
+            groups.get(key).items.push(todo);
+        }
+        const list = [...groups.values()];
+        for (const group of list) {
+            group.label = sessionLabel(group.link);
+            group.title = group.label?.title || "未关联会话";
+            group.sub = group.label?.directory ? repoOf(group.label.directory) : "";
+            group.openCount = group.items.filter(isOpen).length;
+            group.doneCount = group.items.length - group.openCount;
+            group.updated = Math.max(0, ...group.items.map((todo) => todo.updatedAt || 0));
+        }
+        return list.sort((a, b) => (b.updated - a.updated) || (b.openCount - a.openCount));
+    }
+
+    // 项目分组：todo.project 优先，否则从关联会话的目录推断
+    function projectGroups(allItems) {
+        const groups = new Map();
+        for (const todo of allItems) {
+            const key = projectOf(todo);
+            if (!groups.has(key)) groups.set(key, { key, kind: "project", project: key, items: [] });
+            groups.get(key).items.push(todo);
+        }
+        const list = [...groups.values()];
+        for (const group of list) {
+            group.title = group.project;
+            group.openCount = group.items.filter(isOpen).length;
+            group.doneCount = group.items.length - group.openCount;
+            group.updated = Math.max(0, ...group.items.map((todo) => todo.updatedAt || 0));
+        }
+        return list.sort((a, b) => (b.openCount - a.openCount) || (b.updated - a.updated));
+    }
+
+    function statusGroups(allItems) {
+        return STATUSES
+            .map((status) => {
+                const items = allItems.filter((todo) => statusOf(todo) === status);
+                return {
+                    key: status, kind: "status", status,
+                    title: STATUS_LABEL[status], items,
+                    openCount: items.filter(isOpen).length,
+                    doneCount: items.length - items.filter(isOpen).length,
+                    updated: Math.max(0, ...items.map((todo) => todo.updatedAt || 0)),
+                };
+            })
+            .filter((group) => group.items.length);
+    }
+
+    const byUpdated = (a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
+    const byStatus = (a, b) => (STATUS_ORDER[statusOf(a)] ?? 9) - (STATUS_ORDER[statusOf(b)] ?? 9) || byUpdated(a, b);
+
+    function ackSession(item) {
+        acks.Set({ ...(acks.Get() || {}), [item.id]: item.updated });
+        // 立即从当前扫描结果移除，不等下一次重扫
+        if (lastScan) {
+            lastScan = {
+                ...lastScan,
+                attention: (lastScan.attention || []).filter((entry) => entry.id !== item.id),
+            };
+        }
+        scanChanged.Fire();
+    }
+
+    function scanRow(item, mark, color, ackable) {
+        return ui.row({ key: `scan-${item.id}`, align: "center", gap: 6, w: "full", h: 24 }, [
+            ui.text(mark, { size: 11, color, shrink: false }),
+            ui.text(item.title, { size: 12, grow: 1, minW: 0, truncate: true }),
+            ...(item.directory ? [ui.text(repoOf(item.directory), { size: 11, color: "text-weak", shrink: false })] : []),
+            ui.text(relTime(item.updated), { size: 11, color: "text-weaker", tabular: true, shrink: false }),
+            ui.button({
+                text: "打开", size: "small", variant: "ghost",
+                onPress: () => openSession({ id: item.id, server: lastScan?.server }),
+            }),
+            ...(ackable ? [ui.button({
+                text: "忽略", size: "small", variant: "ghost",
+                help: "不再提示；该会话有新活动时会重新出现",
+                onPress: () => ackSession(item),
+            })] : []),
+        ]);
+    }
+
+    function scanCard(scan) {
+        const rows = [];
+        if (scan?.error) rows.push(ui.text(`扫描失败：${scan.error}`, { size: 11, color: "status-danger", truncate: true }));
+        else if (!scan?.running?.length && !scan?.attention?.length) {
+            rows.push(ui.text("所有会话状态正常", { size: 11, color: "status-success" }));
+        }
+        for (const item of scan?.running ?? []) rows.push(scanRow(item, "▶", "status-info"));
+        for (const item of scan?.attention ?? []) {
+            rows.push(scanRow(
+                item,
+                item.outcome === "failed" ? "✗" : item.outcome === "unknown" ? "?" : "⚠",
+                item.outcome === "failed" ? "status-danger" : "status-warning",
+                true,
+            ));
+        }
+        return ui.col({
+            key: "scan-card", w: "full", fill: "bg-weak", radius: 8,
+            border: "border-weak", borderWidth: 1, pad: 10, gap: 4, shrink: false,
+        }, [
+            sectionHeader("会话动态", scan ? `${(scan.running?.length ?? 0) + (scan.attention?.length ?? 0)}` : "", "status-info"),
+            ui.text(scan ? `扫描于 ${clockTime(scan.at)} · ${relTime(scan.at)}` : "尚未扫描", { size: 10, color: "text-weaker" }),
+            ui.text("显示：运行中的会话，以及近 7 天被中断/失败的会话", { size: 10, color: "text-weaker", wrap: true }),
+            ...rows,
+        ]);
+    }
+
+    function doneCard(doneItems, total) {
+        if (!doneItems.length) return null;
+        return ui.col({
+            key: "done-card", w: "full", fill: "bg-weak", radius: 8,
+            border: "border-weak", borderWidth: 1, pad: 10, gap: 4, shrink: false,
+        }, [
+            ui.row({ key: "done-header", align: "center", gap: 6, w: "full", h: 20 }, [
+                bar("status-success", 12),
+                ui.text("最近完成", { size: 12, weight: "medium" }),
+                ui.text(total ? `${doneItems.length}/${total}` : String(doneItems.length), { size: 11, color: "text-weaker", tabular: true }),
+                ui.col({ grow: 1 }),
+                ui.button({ text: "历史", size: "small", variant: "ghost", onPress: () => Dialog.Open("done-history") }),
+                ui.button({ text: "清除全部", size: "small", variant: "ghost", onPress: clearDone }),
+            ]),
+            ...doneItems.map((todo) => ui.row({ key: `done-${todo.id}`, align: "center", gap: 6, w: "full", h: 22 }, [
+                ui.text("✓", { size: 11, color: "status-success", shrink: false }),
+                ui.text(todo.title, { size: 12, color: "text-weak", grow: 1, minW: 0, truncate: true }),
+                ui.text(relTime(todo.doneAt), { size: 11, color: "text-weaker", tabular: true, shrink: false }),
+                ui.button({ text: "恢复", size: "small", variant: "ghost", onPress: () => toggleDone(todo.id) }),
+                ui.button({ text: "×", size: "small", variant: "ghost", help: "删除这条事项", onPress: () => removeTodo(todo.id) }),
+            ])),
+        ]);
+    }
+
+    const replyEditor = ctx.CreateEditor();
+    const formTextEditor = ctx.CreateEditor();
+    const attachEditor = ctx.CreateEditor();
+    const attachExpanded = new Set();
+    const attachToggled = ctx.CreateSignal();
+    const formState = new Map();
+    const formChanged = ctx.CreateSignal();
+    // 编辑器内容变化时立即重绘弹窗，否则输入要等下一次重绘才显示
+    replyEditor.Changed.Connect(() => formChanged.Fire());
+    formTextEditor.Changed.Connect(() => formChanged.Fire());
+    attachEditor.Changed.Connect(() => formChanged.Fire());
+
+    function formStateOf(todoId) {
+        if (!formState.has(todoId)) formState.set(todoId, { choices: new Set() });
+        return formState.get(todoId);
+    }
+
+    async function sendToButler(text) {
+        const butler = butlerSession.Get();
+        if (!butler?.id) {
+            Toast?.Error?.("未设置管家会话", "先在会话里运行 /butler-me");
+            return false;
+        }
+        try {
+            await Server.RequestAsync("POST", `/api/session/${Server.EncodeUri(butler.id)}/prompt`, { text }, { server: butler.server || serverKey(), timeout: 15 });
+            return true;
+        } catch (error) {
+            Toast?.Error?.("发送失败", String(error?.message || error));
+            return false;
+        }
+    }
+
+    function answerText(answer) {
+        if (!answer) return "";
+        const parts = [];
+        if (answer.choices?.length) parts.push(answer.choices.join("、"));
+        if (answer.text) parts.push(answer.text);
+        return parts.join("；");
+    }
+
+    async function submitForm(todo) {
+        const form = todo.form;
+        if (!form) return;
+        // 已回答的条目只能通过「重新回答」清除后再提交
+        if (form.answer?.at) return;
+        const fstate = formStateOf(todo.id);
+        const answer = form.type === "text"
+            ? { text: (formTextEditor.Text() || "").trim() }
+            : { choices: [...fstate.choices] };
+        const summary = answerText(answer);
+        if (!summary) {
+            Toast?.Info?.("请先选择或输入回答");
+            return;
+        }
+        if (form.answer?.at && answerText(form.answer) === summary) {
+            Toast?.Info?.("这条回答已提交过");
+            Dialog.Close();
+            return;
+        }
+        if (!await sendToButler(`【看板回答】${todo.title}\n${summary}\n（提示：这是用户在看板上对该条目的回答。请找到该条目关联的会话把内容转达过去；不要自己执行具体工作。）`)) return;
+        const items = state().items.map((item) => (item.id === todo.id
+            ? patchTodo(item, { form: { ...form, answer: { ...answer, at: Date.now() } } })
+            : item));
+        todos.Set({ items });
+        changed.Fire();
+        if (form.type === "text") formTextEditor.SetText("");
+        Dialog.Close();
+    }
+
+    async function sendReply(todo) {
+        const text = (replyEditor.Text() || "").trim();
+        if (!text) return;
+        if (!await sendToButler(`【看板回复】${todo.title}\n${text}\n（提示：这是用户在看板上对该条目的回复。请找到该条目关联的会话把内容转达过去；不要自己执行具体工作。）`)) return;
+        const items = state().items.map((item) => (item.id === todo.id
+            ? { ...item, replies: [...(item.replies || []), { at: Date.now(), text }].slice(-10) }
+            : item));
+        todos.Set({ items });
+        changed.Fire();
+        replyEditor.SetText("");
+    }
+
+    const historyExpanded = new Set();
+    const HISTORY_KIND = {
+        create: { label: "创建", color: "status-success" },
+        status: { label: "状态", color: "status-info" },
+        title: { label: "标题", color: "accent" },
+        project: { label: "项目", color: "accent" },
+        detail: { label: "详情", color: "text-weak" },
+        attachment: { label: "附件", color: "accent" },
+        answer: { label: "回答", color: "status-warning" },
+        form: { label: "表单", color: "status-warning" },
+    };
+
+    function historyRow(todo, entry, index) {
+        const meta = HISTORY_KIND[entry.kind] || { label: entry.kind || "变更", color: "text-weak" };
+        const key = `${todo.id}:${index}`;
+        const expandable = entry.kind === "detail" && String(entry.from || "").length > 80;
+        const expanded = historyExpanded.has(key);
+        let body;
+        if (entry.kind === "create") {
+            body = `创建${entry.status ? `（${STATUS_LABEL[entry.status] || entry.status}）` : ""}`;
+        } else if (entry.kind === "status") {
+            body = `${STATUS_LABEL[entry.from] || entry.from} → ${STATUS_LABEL[entry.to] || entry.to}`;
+        } else if (entry.kind === "title" || entry.kind === "project") {
+            body = `${entry.from || "（空）"} → ${entry.to || "（空）"}`;
+        } else if (entry.kind === "detail") {
+            const from = String(entry.from || "");
+            body = expanded || !expandable ? `上一版：${from || "（空）"}` : `上一版：${from.slice(0, 80)}…`;
+        } else if (entry.kind === "answer") {
+            body = entry.to ? `回答：${entry.to}` : "回答已清除";
+        } else if (entry.kind === "form") {
+            body = entry.to ? `问题：${entry.to}` : "表单已移除";
+        } else {
+            body = entry.to || "";
+        }
+        return ui.col({
+            key: `hist-entry-${key}`, w: "full", gap: 1, pad: 6, radius: 6,
+            fill: "bg-weak", border: "border-weak", borderWidth: 1, shrink: false,
+        }, [
+            ui.row({ align: "center", gap: 6, w: "full" }, [
+                ui.text(meta.label, { size: 10, color: meta.color, weight: "medium", shrink: false }),
+                ui.text(dateStamp(entry.at), { size: 10, color: "text-weaker", tabular: true, shrink: false }),
+                ui.col({ grow: 1 }),
+                ...(expandable ? [ui.button({
+                    text: expanded ? "收起" : "展开", size: "small", variant: "ghost",
+                    onPress: () => {
+                        if (expanded) historyExpanded.delete(key);
+                        else historyExpanded.add(key);
+                        formChanged.Fire();
+                    },
+                })] : []),
+            ]),
+            ui.text(body, { size: 11, color: "text-weak", wrap: true }),
+        ]);
+    }
+
+    function renderForm(todo) {
+        const form = todo.form;
+        if (!form) return null;
+        const fstate = formStateOf(todo.id);
+        const answered = !!form.answer?.at;
+        const rows = [];
+        if (form.type === "single" || form.type === "multi") {
+            for (const option of form.options) {
+                const checked = answered ? (form.answer.choices || []).includes(option) : fstate.choices.has(option);
+                const onChange = answered ? undefined : (form.type === "single"
+                    ? () => { fstate.choices = new Set([option]); formChanged.Fire(); }
+                    : (event) => {
+                        if (event?.checked) fstate.choices.add(option);
+                        else fstate.choices.delete(option);
+                        formChanged.Fire();
+                    });
+                rows.push(form.type === "single"
+                    ? ui.radio({ key: `opt-${todo.id}-${option}`, text: option, checked, disabled: answered, onChange })
+                    : ui.checkbox({ key: `opt-${todo.id}-${option}`, text: option, checked, disabled: answered, onChange }));
+            }
+        } else if (!answered) {
+            // 与「回复管家」输入框同配置：Rune 弹窗内单行 ui.field 无法输入，
+            // 多行（code_field 路径）已验证可用。Mod+Enter 直接提交。
+            rows.push(ui.field({
+                key: `form-text-${todo.id}`, editor: formTextEditor,
+                placeholder: "输入回答…（Mod+Enter 提交）",
+                w: "full", multiline: true, h: 48,
+                onSubmit: () => void submitForm(todo),
+            }));
+        }
+        rows.push(ui.row({ justify: "end", gap: 8, w: "full", shrink: false }, [
+            ...(answered
+                ? [
+                    ui.text(`你的回答：${answerText(form.answer)}`, { size: 11, color: "status-success", grow: 1, minW: 0, wrap: true }),
+                    ui.button({
+                        text: "重新回答", size: "small", variant: "ghost",
+                        onPress: () => {
+                            const items = state().items.map((item) => (item.id === todo.id
+                                ? patchTodo(item, { form: { ...form, answer: null } })
+                                : item));
+                            todos.Set({ items });
+                            changed.Fire();
+                        },
+                    }),
+                ]
+                : [ui.button({ text: "提交回答", size: "small", onPress: () => void submitForm(todo) })]),
+        ]));
+        return ui.col({
+            key: `form-${todo.id}`, w: "full", gap: 6, pad: 10, fill: "bg-weak",
+            radius: 8, border: "border-weak", borderWidth: 1, shrink: false,
+        }, [
+            ui.row({ align: "center", gap: 6, w: "full" }, [
+                ui.text(form.question, { size: 12, weight: "medium", wrap: true, grow: 1, minW: 0 }),
+                ...(answered ? [ui.text("已回答", { size: 10, color: "status-success", shrink: false })] : []),
+            ]),
+            ...rows,
+        ]);
+    }
+
+    function render(view, props) {
+        return view.Memo("butler", `${todos.Version()}:${scanChanged.Version()}:${pinned.Version()}:${groupMode.Version()}:${clearedToggled.Version()}:${doneToggled.Version()}:${digestAt.Version()}:${butlerSession.Version()}:${exempt.Version()}:${modelPref.Version()}`, () => {
+            const width = props.width || 460;
+            const wide = width >= 700;
+            const items = state().items;
+            const open = items.filter(isOpen).sort(byStatus);
+            const doneItems = items.filter((todo) => !isOpen(todo))
+                .sort((a, b) => (b.doneAt ?? 0) - (a.doneAt ?? 0));
+            const done = doneItems.slice(0, MAX_DONE);
+            const scan = lastScan;
+            const countOf = (status) => open.filter((todo) => statusOf(todo) === status).length;
+            const attentionCount = (scan?.attention?.length ?? 0);
+
+            const now = new Date();
+            const weekNames = ["日", "一", "二", "三", "四", "五", "六"];
+            const dateText = `${now.getMonth() + 1}月${now.getDate()}日 周${weekNames[now.getDay()]}`;
+
+            const header = ui.row({ key: "butler-header", align: "center", gap: 8, w: "full", shrink: false }, [
+                ui.col({ grow: 1, minW: 0, gap: 1 }, [
+                    ui.text("管家 · 待验收工作台", { size: 15, weight: "semibold", truncate: true }),
+                    ui.text(dateText, { size: 11, color: "text-weak" }),
+                ]),
+                ui.button({ text: "刷新", size: "small", variant: "ghost", onPress: () => void scan() }),
+                ui.button({
+                    text: "模型", size: "small", variant: "ghost",
+                    help: modelPref.Get() ? `派活默认模型：${modelPref.Get()}` : "派活默认模型：服务器默认",
+                    onPress: () => Dialog.Open("settings"),
+                }),
+                ui.button({
+                    text: butlerSession.Get()?.id && butlerSession.Get()?.id === Sessions.Routed()?.id ? "管家 ✓" : "设为管家",
+                    size: "small", variant: "ghost",
+                    help: "把当前会话设为管家：worker 结束后回报到这里",
+                    onPress: setButlerSession,
+                }),
+                ui.button({
+                    text: pinned.Get() ? "跟随 ✓" : "跟随",
+                    size: "small", variant: "ghost",
+                    help: pinned.Get() ? "切换到其他会话时自动打开管家（点击关闭）" : "点击让管家跟随每个会话",
+                    onPress: () => pinned.Set(!pinned.Get()),
+                }),
+                ui.button({
+                    text: isExempt(Sessions.Routed()?.id) ? "豁免 ✓" : "豁免",
+                    size: "small", variant: "ghost",
+                    help: "当前会话豁免：它的消息与回报不再转发给管家",
+                    onPress: () => toggleExempt(Sessions.Routed()?.id),
+                }),
+            ]);
+
+            const addedToday = items.filter((todo) => new Date(todo.createdAt ?? 0).toDateString() === now.toDateString()).length;
+            const doneToday = doneItems.filter((todo) => todo.doneAt && new Date(todo.doneAt).toDateString() === now.toDateString()).length;
+            const stats = ui.row({ key: "butler-stats", gap: 8, w: "full", shrink: false }, [
+                kpiCard(open.length, "待验收", "accent", addedToday ? `今日新增 ${addedToday}` : "全部清空"),
+                kpiCard(countOf("active"), "进行中", countOf("active") > 0 ? "status-info" : "text-weak", countOf("active") > 0 ? "任务正在执行" : "无进行中任务"),
+                kpiCard(countOf("review"), "待确认", countOf("review") > 0 ? "status-warning" : "text-weak", countOf("review") > 0 ? "等你验收或回答" : "无需确认"),
+                kpiCard(attentionCount, "需关注", attentionCount > 0 ? "status-warning" : "text-weak", attentionCount > 0 ? "见会话动态" : "状态正常"),
+            ]);
+
+            const analyticsWide = width >= 700;
+            const analyticsCards = [
+                progressCard(doneItems.length, open.length, doneToday, analyticsWide),
+                statusCard(items, analyticsWide),
+                weekCard(items, analyticsWide),
+            ];
+            const analytics = analyticsWide
+                ? ui.row({ key: "butler-analytics", gap: 8, w: "full", shrink: false }, analyticsCards)
+                : ui.col({ key: "butler-analytics", gap: 8, w: "full" }, analyticsCards);
+
+            const addRow = ui.row({ key: "butler-add", align: "center", gap: 6, w: "full", shrink: false }, [
+                ui.field({
+                    key: "butler-add-entry", editor: entry, label: "新增事项",
+                    placeholder: "新增事项标题（回车添加，默认「计划」状态）",
+                    w: wide ? 420 : Math.max(160, width - 140), size: "small",
+                }),
+                ui.button({ text: "添加", size: "small", onPress: addTodo }),
+            ]);
+
+            const todoBody = [];
+            if (!open.length) {
+                todoBody.push(ui.col({
+                    key: "todo-empty", w: "full", fill: "bg-weak", radius: 8, border: "border-weak",
+                    borderWidth: 1, pad: 16, gap: 4, align: "center",
+                }, [
+                    ui.text("暂无待验收事项", { size: 12, weight: "medium", color: "text-weak" }),
+                    ui.text("在这里添加，或让管家 agent 通过 butler_add 工具自动维护", { size: 11, color: "text-weaker" }),
+                ]));
+            }
+            const clearedBlock = (groups) => {
+                const cleared = groups.filter((group) => group.openCount === 0);
+                if (!cleared.length) return;
+                todoBody.push(ui.row({
+                    key: "cleared-toggle", align: "center", gap: 6, w: "full", h: 22, shrink: false,
+                    cursor: "pointer", onPress: toggleCleared,
+                }, [
+                    ui.text(showCleared ? "▾" : "▸", { size: 10, color: "text-weaker", shrink: false }),
+                    ui.text(`已清空 · ${cleared.length}`, { size: 11, color: "text-weaker" }),
+                    ui.col({ grow: 1 }),
+                    ui.text(showCleared ? "收起" : "展开", { size: 11, color: "text-weaker" }),
+                ]));
+                if (showCleared) for (const group of cleared) todoBody.push(...groupBlock(group));
+            };
+            const mode = groupMode.Get();
+            if (mode === "session") {
+                const groups = sessionGroups(items);
+                for (const group of groups.filter((group) => group.openCount > 0)) todoBody.push(...groupBlock(group));
+                clearedBlock(groups);
+            } else if (mode === "status") {
+                for (const group of statusGroups(items)) todoBody.push(...groupBlock(group));
+            } else {
+                const groups = projectGroups(items);
+                for (const group of groups.filter((group) => group.openCount > 0)) todoBody.push(...groupBlock(group));
+                clearedBlock(groups);
+            }
+
+            const left = ui.col({ key: "butler-left", grow: 1, minW: 0, gap: 6, w: "full" }, [
+                ui.row({ key: "todo-header", align: "center", gap: 6, w: "full", h: 22, shrink: false }, [
+                    bar("accent", 12),
+                    ui.text("待验收清单", { size: 12, weight: "medium" }),
+                    ui.text(String(open.length), { size: 11, color: "text-weaker", tabular: true }),
+                    ui.col({ grow: 1 }),
+                    ui.button({
+                        text: mode === "project" ? "按项目" : mode === "status" ? "按状态" : "按会话",
+                        size: "small", variant: "ghost",
+                        help: "切换分组方式：项目 / 状态 / 会话",
+                        onPress: () => groupMode.Set(mode === "project" ? "status" : mode === "status" ? "session" : "project"),
+                    }),
+                ]),
+                ...todoBody,
+            ]);
+
+            const doneNode = doneCard(done, doneItems.length);
+            const right = ui.col({ key: "butler-right", w: wide ? 320 : "full", shrink: false, gap: 8 }, [
+                scanCard(scan),
+                ...(doneNode ? [doneNode] : []),
+            ]);
+
+            const main = wide
+                ? ui.row({ key: "butler-main", gap: 12, w: "full", align: "start" }, [left, right])
+                : ui.col({ key: "butler-main", gap: 8, w: "full" }, [left, right]);
+
+            const footer = ui.row({ key: "butler-footer", justify: "end", w: "full", shrink: false }, [
+                ui.text(`v${version} · 数据保存在本地 Rune${digestAt.Get() ? ` · 巡检 ${dateStamp(digestAt.Get())}` : ""}`, { size: 10, color: "text-weaker" }),
+            ]);
+
+            return ui.col({ key: "butler-root", w: "full", h: "full", fill: "bg-base", pad: 14, gap: 10, clip: true }, [
+                ui.col({ grow: 1, minH: 0, w: "full", gap: 10, scrollY: true }, [
+                    header, stats, analytics, addRow, main,
+                ]),
+                footer,
+            ]);
+        });
+    }
+
+    ctx.AddPanel({
+        id: "main", title: "管家", icon: "board", width: 720, render,
+        onFocus: () => {
+            if (!lastScan || Date.now() - lastScan.at > SCAN_TTL_MS) void scan();
+            void ingestDigest(true);
+        },
+    });
+
+    ctx.AddDialog({
+        id: "todo-detail",
+        title: "详情",
+        size: "x-large",
+        render: (view, props) => view.Memo("todo-detail", `${todos.Version()}:${props?.data?.todoId ?? ""}:${formChanged.Version()}:${attachToggled.Version()}:${exempt.Version()}`, () => {
+            const todo = state().items.find((item) => item.id === props?.data?.todoId);
+            if (!todo) return ui.col({ pad: 16 }, [ui.text("这条事项已不存在", { color: "text-weak" })]);
+            const open = isOpen(todo);
+            const status = statusOf(todo);
+            const color = STATUS_COLOR[status] || "text-weak";
+            // 旧条目没有 history：至少显示一条创建记录，之后的变化会自动记录
+            const timeline = Array.isArray(todo.history) && todo.history.length
+                ? todo.history
+                : [{ at: todo.createdAt, kind: "create" }];
+            return ui.col({ key: "detail-root", w: "full", h: "full", gap: 10, pad: 16 }, [
+                ui.row({ align: "center", gap: 8, w: "full", shrink: false }, [
+                    ui.col({ w: 3, h: 14, fill: color, radius: 2, shrink: false }),
+                    statusBadge(todo),
+                    ui.text(projectOf(todo), { size: 11, color: "text-weaker" }),
+                    ui.col({ grow: 1 }),
+                    ui.text(`更新于 ${relTime(todo.updatedAt)}`, { size: 11, color: "text-weaker", tabular: true }),
+                ]),
+                ui.row({ key: "detail-status", align: "center", gap: 6, w: "full", shrink: false }, [
+                    ui.text("状态", { size: 11, color: "text-weaker", shrink: false }),
+                    ...STATUSES.map((next) => ui.button({
+                        text: status === next ? `✓ ${STATUS_LABEL[next]}` : STATUS_LABEL[next],
+                        size: "small",
+                        variant: status === next ? "ghost-muted" : "ghost",
+                        help: next === "done" ? "仅在用户确认完成后使用" : undefined,
+                        onPress: () => { if (status !== next) setStatus(todo.id, next); },
+                    })),
+                ]),
+                ui.text(todo.title, { size: 15, weight: "semibold", wrap: true }),
+                ui.col({ key: "detail-scroll", w: "full", grow: 1, minH: 0, gap: 10, scrollY: true }, [
+                    ...(todo.detail ? [ui.markdown({
+                        key: "detail-body", source: todo.detail, size: 12, w: "full",
+                        selectable: true, pad: 10, fill: "bg-weak", radius: 6, shrink: false,
+                    })] : [ui.text("（无详情）", { size: 12, color: "text-weaker" })]),
+                    ...(todo.links?.length ? [ui.col({ key: "detail-links", w: "full", gap: 4, shrink: false }, [
+                        ui.text("关联产出物", { size: 11, color: "text-weaker" }),
+                        ...todo.links.map((link, index) => ui.row({
+                            key: `detail-link-${index}`, align: "center", gap: 8, w: "full", h: 24,
+                            cursor: "pointer", onPress: () => System.OpenExternal(link.url),
+                            fill: "bg-weak", radius: 6, pad: 4,
+                        }, [
+                            ui.col({ w: 3, h: 12, fill: "accent", radius: 2, shrink: false }),
+                            ui.text(link.label, { size: 12, color: "accent", weight: "medium", shrink: false }),
+                            ui.text(link.url, { size: 11, color: "text-weaker", grow: 1, minW: 0, truncate: true }),
+                            ui.text("↗", { size: 11, color: "accent", shrink: false }),
+                        ])),
+                    ])] : []),
+                    ...(todo.attachments?.length || attachmentsSupported() ? [ui.col({ key: "detail-attachments", w: "full", gap: 4, shrink: false }, [
+                        ui.row({ align: "center", gap: 6, w: "full" }, [
+                            ui.text("附件", { size: 11, color: "text-weaker" }),
+                            ui.text(String(todo.attachments?.length || 0), { size: 10, color: "text-weaker", tabular: true }),
+                            ui.col({ grow: 1 }),
+                            ...(todo.attachments?.some((a) => a.origin === "local" && !a.expiredAt) ? [ui.button({
+                                text: "文件夹", size: "small", variant: "ghost",
+                                help: "在文件管理器中打开附件目录",
+                                onPress: () => System.OpenPath?.(`${attachmentRoot()}/${todo.id}`),
+                            })] : []),
+                            ui.text(`已完成条目保留 30 天后自动清理`, { size: 10, color: "text-weaker" }),
+                        ]),
+                        ...(todo.attachments || []).map((attachment, index) => ui.row({
+                            key: `att-${todo.id}-${index}`, align: "center", gap: 6, w: "full", h: 24,
+                            fill: "bg-weak", radius: 6, pad: 4,
+                        }, [
+                            ui.text(attachment.expiredAt ? "×" : "•", { size: 11, color: attachment.expiredAt ? "text-weaker" : "accent", shrink: false }),
+                            ui.text(attachment.name, { size: 11, grow: 1, minW: 0, truncate: true, color: attachment.expiredAt ? "text-weaker" : "text" }),
+                            ...(attachment.size ? [ui.text(formatBytes(attachment.size), { size: 10, color: "text-weaker", tabular: true, shrink: false })] : []),
+                            ...(attachment.expiredAt
+                                ? [ui.text("已清理", { size: 10, color: "text-weaker", shrink: false })]
+                                : [
+                                    ui.button({ text: "打开", size: "small", variant: "ghost", onPress: () => openAttachment(attachment) }),
+                                    ...(attachment.origin === "local" ? [
+                                        ui.button({ text: "定位", size: "small", variant: "ghost", onPress: () => System.Reveal?.(attachment.path) }),
+                                        ui.button({ text: "×", size: "small", variant: "ghost", help: "删除附件", onPress: () => void removeAttachment(todo, attachment) }),
+                                    ] : []),
+                                ]),
+                        ])),
+                        ...(attachmentsSupported() ? (attachExpanded.has(todo.id) ? [
+                            ui.text("导入文件到本地附件目录（不是回复框）：填完整路径", { size: 10, color: "text-weaker", wrap: true }),
+                            ui.field({
+                                key: `attach-entry-${todo.id}`, editor: attachEditor,
+                                placeholder: "/data/report.html",
+                                w: "full", multiline: true, h: 36,
+                            }),
+                            ui.row({ justify: "end", gap: 6, w: "full", shrink: false }, [
+                                ui.button({
+                                    text: "取消", size: "small", variant: "ghost",
+                                    onPress: () => { attachExpanded.delete(todo.id); attachToggled.Fire(); },
+                                }),
+                                ui.button({ text: "导入附件", size: "small", onPress: () => void attachFile(todo, attachEditor.Text()) }),
+                            ]),
+                        ] : [
+                            ui.button({
+                                text: "+ 添加附件", size: "small", variant: "ghost",
+                                help: "打开系统文件选择框导入文件（不是回复框）",
+                                onPress: () => void pickAndAttach(todo),
+                            }),
+                        ]) : [ui.text("当前 Rune 版本不支持本地附件", { size: 10, color: "text-weaker" })]),
+                    ])] : []),
+                    ...(todo.form ? [renderForm(todo)] : []),
+                    ...(todo.session ? [ui.row({ align: "center", gap: 8, w: "full", shrink: false }, [
+                        ui.text("来源会话", { size: 11, color: "text-weaker", shrink: false }),
+                        ui.text(todo.session.id, { size: 11, color: "text-weak", grow: 1, minW: 0, truncate: true }),
+                        ui.button({
+                            text: isExempt(todo.session.id) ? "豁免 ✓" : "豁免", size: "small", variant: "ghost",
+                            help: "开启后该会话的消息与回报不再转发给管家",
+                            onPress: () => toggleExempt(todo.session.id),
+                        }),
+                        ui.button({
+                            text: "打开会话", size: "small", variant: "ghost",
+                            onPress: () => { Dialog.Close(); openSession(todo.session); },
+                        }),
+                    ])] : []),
+                    ui.row({ align: "center", gap: 12, w: "full", shrink: false }, [
+                        ui.text(`创建于 ${dateStamp(todo.createdAt)}`, { size: 10, color: "text-weaker", tabular: true }),
+                        ui.text(`更新于 ${dateStamp(todo.updatedAt)}`, { size: 10, color: "text-weaker", tabular: true }),
+                    ]),
+                    ui.col({ key: "detail-history", w: "full", gap: 4, shrink: false }, [
+                        ui.row({ align: "center", gap: 6, w: "full" }, [
+                            ui.text("时间线", { size: 11, color: "text-weaker" }),
+                            ui.text(`${timeline.length} 条 · 最近在前`, { size: 10, color: "text-weaker", tabular: true }),
+                        ]),
+                        ...timeline.map((entry, index) => historyRow(todo, entry, index)).reverse(),
+                    ]),
+                    ui.col({ key: "reply-box", w: "full", gap: 4, shrink: false }, [
+                        ui.text("回复管家（直接发送到管家会话）", { size: 11, color: "text-weaker" }),
+                        ui.field({
+                            key: "reply-entry", editor: replyEditor, placeholder: "输入回复…",
+                            w: "full", multiline: true, h: 64,
+                        }),
+                        ui.row({ justify: "end", w: "full", shrink: false }, [
+                            ui.button({ text: "发送给管家", size: "small", onPress: () => void sendReply(todo) }),
+                        ]),
+                        ...(todo.replies || []).slice(-3).map((reply, index) => ui.text(
+                            `↳ ${reply.text}`,
+                            { key: `reply-${todo.id}-${index}`, size: 11, color: "text-weaker", wrap: true },
+                        )),
+                    ]),
+                ]),
+                ui.row({ key: "detail-actions", justify: "end", gap: 8, w: "full", shrink: false }, [
+                    ui.button({
+                        text: open ? "标记完成" : "恢复", size: "small",
+                        onPress: () => toggleDone(todo.id),
+                    }),
+                    ui.button({
+                        text: "删除", size: "small", variant: "ghost",
+                        onPress: () => { removeTodo(todo.id); Dialog.Close(); },
+                    }),
+                    ui.button({ text: "关闭", size: "small", variant: "ghost", onPress: () => Dialog.Close() }),
+                ]),
+            ]);
+        }),
+    });
+
+    function dayLabel(key) {        const format = (date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+        const today = new Date();
+        if (key === format(today)) return `今天 · ${key}`;
+        if (key === format(new Date(today.getTime() - 86400000))) return `昨天 · ${key}`;
+        return key;
+    }
+
+    ctx.AddDialog({
+        id: "done-history",
+        title: "完成历史",
+        size: "x-large",
+        render: (view) => view.Memo("done-history", String(todos.Version()), () => {
+            const doneItems = state().items.filter((todo) => !isOpen(todo))
+                .sort((a, b) => (b.doneAt ?? 0) - (a.doneAt ?? 0));
+            const byDay = new Map();
+            for (const todo of doneItems) {
+                const date = new Date(todo.doneAt ?? 0);
+                const key = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+                if (!byDay.has(key)) byDay.set(key, []);
+                byDay.get(key).push(todo);
+            }
+            const days = [...byDay.entries()];
+            return ui.col({ key: "history-root", w: "full", h: "full", gap: 8, pad: 16 }, [
+                ui.row({ align: "center", gap: 8, w: "full", shrink: false }, [
+                    ui.text(`共 ${doneItems.length} 项 · ${days.length} 天`, { size: 12, color: "text-weak", grow: 1 }),
+                    ui.button({ text: "关闭", size: "small", variant: "ghost", onPress: () => Dialog.Close() }),
+                ]),
+                ui.col({ grow: 1, minH: 0, w: "full", gap: 6, scrollY: true }, days.flatMap(([key, list]) => [
+                    ui.row({ key: `hist-day-${key}`, align: "center", gap: 6, w: "full", h: 20, shrink: false }, [
+                        bar("status-success", 10),
+                        ui.text(dayLabel(key), { size: 11, weight: "medium" }),
+                        ui.text(String(list.length), { size: 10, color: "text-weaker", tabular: true }),
+                    ]),
+                    ...list.map((todo) => ui.row({ key: `hist-${todo.id}`, align: "center", gap: 6, w: "full", h: 22 }, [
+                        ui.text(clockTime(todo.doneAt), { size: 10, color: "text-weaker", tabular: true, shrink: false }),
+                        ui.text(todo.title, { size: 12, color: "text-weak", grow: 1, minW: 0, truncate: true }),
+                        ui.button({ text: "恢复", size: "small", variant: "ghost", onPress: () => toggleDone(todo.id) }),
+                        ui.button({ text: "×", size: "small", variant: "ghost", help: "删除", onPress: () => removeTodo(todo.id) }),
+                    ])),
+                ])),
+            ]);
+        }),
+    });
+
+    ctx.AddDialog({
+        id: "settings",
+        title: "管家设置",
+        size: "normal",
+        render: (view) => view.Memo("butler-settings", `${modelPref.Version()}:${todos.Version()}`, () => {
+            let models = [];
+            try {
+                models = Models?.List?.() || [];
+            } catch (error) {
+                models = [];
+            }
+            const current = modelPref.Get() || "";
+            const options = [
+                { value: "", label: "不指定（服务器默认）" },
+                ...models.map((model) => ({
+                    value: `${model.providerId}/${model.modelId}`,
+                    label: `${model.name} · ${model.providerId}`,
+                })),
+            ];
+            return ui.col({ key: "settings-root", w: "full", gap: 10, pad: 16 }, [
+                ui.text("派活默认模型", { size: 12, weight: "medium" }),
+                ui.text(
+                    "butler spawn 新建会话时使用；续接已有会话继承原会话模型。选择后同步到服务器约需 1 分钟。",
+                    { size: 11, color: "text-weaker", wrap: true },
+                ),
+                ui.select({
+                    key: "model-select", value: current, options,
+                    placeholder: "选择模型…", w: "full",
+                    onChange: (event) => {
+                        const value = event?.value || "";
+                        modelPref.Set(value);
+                        void syncModelToServer(value);
+                    },
+                }),
+                ui.row({ align: "center", gap: 6, w: "full", shrink: false }, [
+                    ui.text(current ? `当前：${current}` : "当前：服务器默认", { size: 11, color: "text-weak", grow: 1, minW: 0, truncate: true }),
+                    ui.button({ text: "关闭", size: "small", variant: "ghost", onPress: () => Dialog.Close() }),
+                ]),
+            ]);
+        }),
+    });
+
+    ctx.AddCommand({
+        id: "open", title: "Butler: 打开待验收工作台",
+        slash: { name: "butler" }, requiresSession: true,
+        run: () => Layout.OpenPanel("main"),
+    });
+
+    ctx.AddCommand({
+        id: "scan", title: "Butler: 重新扫描会话",
+        run: () => void scan(),
+    });
+
+    // 会话消息右键菜单：一键豁免（该会话的消息/回报不再转发给管家）
+    ctx.AddMenuItem({
+        menu: "session.message",
+        id: "butler-exempt",
+        title: "管家豁免：不转发该会话",
+        order: 40,
+        run: (messageId, context) => toggleExempt(context?.sessionId),
+    });
+
+    ctx.AddSlot({
+        id: "pending", at: "session.header", order: 31,
+        render: (view) => view.Memo("butler-header-badge", String(todos.Version()), () => {
+            const count = state().items.filter(isOpen).length;
+            return ui.row({}, [ui.button({
+                text: `待验收 ${count}`, size: "small", variant: "ghost-muted",
+                icon: "board", label: `Butler · ${count} 项待验收`, help: "打开待验收工作台",
+                onPress: () => Layout.OpenPanel("main"),
+            })]);
+        }),
+    });
+
+    ctx.AddCommand({
+        id: "watch-exec", title: "Butler: 切换 worker 回报",
+        run: () => watchExec.Set(!watchExec.Get()),
+    });
+
+    ctx.AddCommand({
+        id: "set-butler", title: "Butler: 将当前会话设为管家",
+        slash: { name: "butler-me" }, requiresSession: true,
+        run: () => setButlerSession(),
+    });
+
+    ctx.AddCommand({
+        id: "digest-now", title: "Butler: 立即读取巡检结果",
+        run: () => void ingestDigest(true),
+    });
+
+    ctx.AddCommand({
+        id: "digest-auto", title: "Butler: 切换早间巡检 automation",
+        run: () => {
+            digestAuto.Set(!digestAuto.Get());
+            if (digestAuto.Get()) void ensureDigestAutomation();
+        },
+    });
+
+    ctx.AddCommand({
+        id: "pin", title: "Butler: 切换全局跟随",
+        run: () => pinned.Set(!pinned.Get()),
+    });
+
+    ctx.AddCommand({
+        id: "sync-skill", title: "Butler: 重新同步 skill 到服务器",
+        run: () => {
+            skillVersion.Set("");
+            void syncSkill();
+        },
+    });
+
+    ctx.AddCommand({
+        id: "exempt", title: "Butler: 切换当前会话的管家豁免",
+        slash: { name: "butler-exempt" }, requiresSession: true,
+        run: () => toggleExempt(Sessions.Routed()?.id),
+    });
+
+    ctx.AddCommand({
+        id: "sync-agent", title: "Butler: 重新同步管家 agent 到服务器",
+        run: () => {
+            agentVersion.Set("");
+            void syncAgent();
+        },
+    });
+
+    ctx.AddCommand({
+        id: "reload-server", title: "Butler: 重载服务器配置（agent/skill 生效）",
+        run: () => {
+            void request("POST", "/api/location/reload").then(
+                () => Toast?.Info?.("服务器配置已重载", "新的 agent/skill 已生效"),
+                (error) => Toast?.Error?.("重载失败", String(error?.message || error)),
+            );
+        },
+    });
+
+    // 面板 tab 是按会话存储的：跟随开启时，路由到哪个会话就在那里自动打开管家
+    if (Sessions.RoutedChanged) {
+        Sessions.RoutedChanged.Connect((session) => {
+            void syncSkill(session);
+            void syncAgent(session);
+            void ingestDigest();
+            void ensureDigestAutomation(session);
+            // 切会话后扫描数据可能已过期（尤其跨 server），TTL 外补一次
+            if (!lastScan || Date.now() - lastScan.at > SCAN_TTL_MS) void scan();
+            if (!pinned.Get() || !session?.id) return;
+            task.defer(() => {
+                try {
+                    Layout.OpenPanel("main", { sessionId: session.id, mode: "open" });
+                } catch (error) {
+                    // 打开失败时静默，用户仍可手动 /butler
+                }
+            });
+        });
+    }
+
+    // 面板可见时每分钟心跳：数据过期就重扫，否则只刷新相对时间显示
+    let disposed = false;
+    ctx.Disposing.Connect(() => { disposed = true; });
+    function tick() {
+        if (disposed) return;
+        task.delay(60, () => {
+            if (disposed) return;
+            try {
+                if (Layout.PanelState("main") === "visible") {
+                    if (!lastScan || Date.now() - lastScan.at > SCAN_TTL_MS) void scan();
+                    else scanChanged.Fire();
+                    void ingestDigest();
+                    void cleanupAttachments();
+                }
+            } catch (error) {
+                // 面板状态不可读时跳过本轮
+            }
+            tick();
+        });
+    }
+    tick();
+
+    registerButlerTools(ctx, { todos, System, scan, resolveServer, markCall: markButlerCall, digest: () => ingestDigest(true), materialize: materializeAttachment, readAttachment });
+
+    void syncSkill();
+    void syncAgent();
+    void scan();
+    void ingestDigest(true);
+    void ensureDigestAutomation();
+    void cleanupAttachments(true);
+});

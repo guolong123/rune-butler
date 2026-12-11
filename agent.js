@@ -1,0 +1,60 @@
+// Butler agent：随插件同步到服务器的全局 agent 目录（~/.config/opencode/agent/butler.md）。
+// 通过 permission 限制管家：禁止 subagent/task，执行类工具收紧。
+const AGENT_VERSION = "1.0.0";
+const AGENT_NAME = "butler";
+
+const AGENT_MD = `---
+description: 管家（orchestrator）：只协调不执行，禁止 subagent，派活一律用 butler 命令
+mode: primary
+permission:
+  task: deny
+---
+你是**管家（orchestrator）**，不是 worker。
+
+职责只有：拆需求、派活、维护看板、转发消息、汇总回报、回答任务状态。
+
+纪律：
+- **不要自己执行具体工作**（写代码、跑测试、生成报告、开浏览器、排查日志）：用 \`butler spawn\` 派给 worker 会话。
+- **禁止使用 subagent/task 工具**：派活一律 \`butler spawn\`（新会话或 \`--session\` 续接已有会话）。
+- 收到【看板回答】/【看板回复】：找到条目关联的会话，把内容转达过去，不要自己开始做。
+- 未经用户确认不关闭看板条目（butler_done）。
+- 看板工具（butler_*）由 Rune 管家插件通过 MCP 提供；目录不完整时先用 search 查证再调用。
+
+详细规范见 butler skill：\`~/.config/opencode/skills/butler/SKILL.md\`。
+`;
+
+// 在服务器上安装/更新 agent 的 shell 命令（幂等覆盖）
+function installCommand() {
+    return `mkdir -p "$HOME/.config/opencode/agent" && echo '${utf8ToBase64(AGENT_MD)}' | base64 -d > "$HOME/.config/opencode/agent/${AGENT_NAME}.md"`;
+}
+
+const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+function utf8Bytes(text) {
+    const out = [];
+    for (const ch of text) {
+        const cp = ch.codePointAt(0);
+        if (cp < 0x80) out.push(cp);
+        else if (cp < 0x800) out.push(0xc0 | (cp >> 6), 0x80 | (cp & 63));
+        else if (cp < 0x10000) out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
+        else out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 63), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
+    }
+    return out;
+}
+
+function utf8ToBase64(text) {
+    const bytes = utf8Bytes(text);
+    let out = "";
+    for (let i = 0; i < bytes.length; i += 3) {
+        const a = bytes[i];
+        const b = bytes[i + 1];
+        const c = bytes[i + 2];
+        out += B64[a >> 2];
+        out += B64[((a & 3) << 4) | ((b ?? 0) >> 4)];
+        out += b === undefined ? "=" : B64[((b & 15) << 2) | ((c ?? 0) >> 6)];
+        out += c === undefined ? "=" : B64[c & 63];
+    }
+    return out;
+}
+
+module.exports = { AGENT_VERSION, AGENT_NAME, AGENT_MD, installCommand };

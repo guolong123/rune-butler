@@ -1,0 +1,43 @@
+id = "butler"
+name = "Butler 管家"
+version = "0.16.0"
+contract = "1.15"
+description = "跨会话待办工作台：优先级待办清单 + 会话健康扫描"
+homepage = "https://github.com/guolong123"
+license = "MIT"
+
+[[stores]]
+name = "butler-todos"
+
+[[stores]]
+name = "butler-pinned"
+
+[[stores]]
+name = "butler-skill-version"
+
+[[stores]]
+name = "butler-agent-version"
+
+[[stores]]
+name = "butler-group-v2"
+
+[[stores]]
+name = "butler-watch-exec"
+
+[[stores]]
+name = "butler-digest-auto"
+
+[[stores]]
+name = "butler-digest-at"
+
+[[stores]]
+name = "butler-acks"
+
+[[stores]]
+name = "butler-session"
+
+[[stores]]
+name = "butler-exempt"
+
+[[stores]]
+name = "butler-model"
