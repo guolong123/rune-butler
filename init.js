@@ -5,7 +5,7 @@ const { registerButlerTools } = require("./tools");
 const { SKILL_VERSION, utf8ToBase64, installCommand } = require("./skill");
 const { AGENT_VERSION, AGENT_NAME, installCommand: agentInstallCommand } = require("./agent");
 
-const version = "0.16.0";
+const version = "0.16.1";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -1292,6 +1292,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
     const replyEditor = ctx.CreateEditor();
     const formTextEditor = ctx.CreateEditor();
+    const formOtherEditor = ctx.CreateEditor();
     const attachEditor = ctx.CreateEditor();
     const attachExpanded = new Set();
     const attachToggled = ctx.CreateSignal();
@@ -1300,7 +1301,10 @@ module.exports = plugin.defineWindow((ctx) => {
     // 编辑器内容变化时立即重绘弹窗，否则输入要等下一次重绘才显示
     replyEditor.Changed.Connect(() => formChanged.Fire());
     formTextEditor.Changed.Connect(() => formChanged.Fire());
+    formOtherEditor.Changed.Connect(() => formChanged.Fire());
     attachEditor.Changed.Connect(() => formChanged.Fire());
+    // 选项列表末尾固定追加的「其它」：允许用户自己输入
+    const OTHER_OPTION = "其它";
 
     function formStateOf(todoId) {
         if (!formState.has(todoId)) formState.set(todoId, { choices: new Set() });
@@ -1336,12 +1340,20 @@ module.exports = plugin.defineWindow((ctx) => {
         // 已回答的条目只能通过「重新回答」清除后再提交
         if (form.answer?.at) return;
         const fstate = formStateOf(todo.id);
+        const otherSelected = fstate.choices.has(OTHER_OPTION);
         const answer = form.type === "text"
             ? { text: (formTextEditor.Text() || "").trim() }
-            : { choices: [...fstate.choices] };
+            : {
+                choices: [...fstate.choices].filter((choice) => choice !== OTHER_OPTION),
+                text: otherSelected ? (formOtherEditor.Text() || "").trim() : "",
+            };
         const summary = answerText(answer);
         if (!summary) {
             Toast?.Info?.("请先选择或输入回答");
+            return;
+        }
+        if (otherSelected && !answer.text) {
+            Toast?.Info?.("选了「其它」时请补充内容");
             return;
         }
         if (form.answer?.at && answerText(form.answer) === summary) {
@@ -1356,6 +1368,7 @@ module.exports = plugin.defineWindow((ctx) => {
         todos.Set({ items });
         changed.Fire();
         if (form.type === "text") formTextEditor.SetText("");
+        else formOtherEditor.SetText("");
         Dialog.Close();
     }
 
@@ -1445,6 +1458,29 @@ module.exports = plugin.defineWindow((ctx) => {
                 rows.push(form.type === "single"
                     ? ui.radio({ key: `opt-${todo.id}-${option}`, text: option, checked, disabled: answered, onChange })
                     : ui.checkbox({ key: `opt-${todo.id}-${option}`, text: option, checked, disabled: answered, onChange }));
+            }
+            // 固定追加「其它」：选中后可自己输入（options 里已有「其它」时不重复）
+            if (!form.options.includes(OTHER_OPTION)) {
+                const otherChecked = answered
+                    ? (form.answer.choices || []).includes(OTHER_OPTION) || Boolean(form.answer.text)
+                    : fstate.choices.has(OTHER_OPTION);
+                const onChangeOther = answered ? undefined : (form.type === "single"
+                    ? () => { fstate.choices = new Set([OTHER_OPTION]); formChanged.Fire(); }
+                    : (event) => {
+                        if (event?.checked) fstate.choices.add(OTHER_OPTION);
+                        else fstate.choices.delete(OTHER_OPTION);
+                        formChanged.Fire();
+                    });
+                rows.push(form.type === "single"
+                    ? ui.radio({ key: `opt-${todo.id}-__other`, text: OTHER_OPTION, checked: otherChecked, disabled: answered, onChange: onChangeOther })
+                    : ui.checkbox({ key: `opt-${todo.id}-__other`, text: OTHER_OPTION, checked: otherChecked, disabled: answered, onChange: onChangeOther }));
+            }
+            if (!answered && fstate.choices.has(OTHER_OPTION)) {
+                rows.push(ui.field({
+                    key: `form-other-${todo.id}`, editor: formOtherEditor,
+                    placeholder: "其它内容…（补充后点「提交回答」）",
+                    w: "full", multiline: true, h: 36,
+                }));
             }
         } else if (!answered) {
             // 与「回复管家」输入框同配置：Rune 弹窗内单行 ui.field 无法输入，
