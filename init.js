@@ -5,7 +5,7 @@ const { registerButlerTools } = require("./tools");
 const { SKILL_VERSION, utf8ToBase64, installCommand } = require("./skill");
 const { AGENT_VERSION, AGENT_NAME, installCommand: agentInstallCommand } = require("./agent");
 
-const version = "0.16.1";
+const version = "0.17.0";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -34,6 +34,8 @@ module.exports = plugin.defineWindow((ctx) => {
     const exempt = Store.Value("butler-exempt", {});
     // 派活新建会话时使用的默认模型（provider/model），空 = 服务器默认
     const modelPref = Store.Value("butler-model", "");
+    // 自动核对：关联 PR 全部合并且无待答表单时自动关闭条目
+    const autoReconcileOn = Store.Value("butler-auto-reconcile", true);
     const changed = ctx.CreateSignal();
     const scanChanged = ctx.CreateSignal();
     const entry = ctx.CreateEditor();
@@ -157,6 +159,74 @@ module.exports = plugin.defineWindow((ctx) => {
         } catch (error) {
             Toast?.Error?.("模型设置同步失败", String(error?.message || error));
         }
+    }
+
+    // ---- 自动核对 ----
+    // 条目 links 里的 PR 全部合并、且没有待回答表单时，自动标记完成（时间线可追溯，可恢复）
+    const prCache = new Map();
+    let lastReconcile = 0;
+
+    function parsePrLink(url) {
+        const text = String(url || "");
+        let match = /^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)/.exec(text);
+        if (match) return { host: "github", owner: match[1], repo: match[2], number: match[3] };
+        match = /^https?:\/\/gitee\.com\/([^/]+)\/([^/]+)\/pulls\/(\d+)/.exec(text);
+        if (match) return { host: "gitee", owner: match[1], repo: match[2], number: match[3] };
+        return null;
+    }
+
+    async function prMerged(pr) {
+        const key = `${pr.host}:${pr.owner}/${pr.repo}#${pr.number}`;
+        const cached = prCache.get(key);
+        if (cached && Date.now() - cached.at < 60 * 60 * 1000) return cached.merged;
+        let merged = false;
+        try {
+            if (Http?.FetchAsync) {
+                const url = pr.host === "github"
+                    ? `https://api.github.com/repos/${pr.owner}/${pr.repo}/pulls/${pr.number}`
+                    : `https://gitee.com/api/v5/repos/${pr.owner}/${pr.repo}/pulls/${pr.number}`;
+                const response = await Http.FetchAsync({
+                    url, timeout: 20,
+                    headers: pr.host === "github" ? { Accept: "application/vnd.github+json" } : undefined,
+                });
+                if (response?.ok) {
+                    const data = response.json || {};
+                    merged = Boolean(data.merged_at || data.merged || data.state === "merged");
+                }
+            }
+        } catch (error) {
+            // 网络不可用时跳过本轮
+        }
+        prCache.set(key, { at: Date.now(), merged });
+        return merged;
+    }
+
+    async function autoReconcile(force) {
+        if (!autoReconcileOn.Get()) return 0;
+        if (!force && Date.now() - lastReconcile < 60 * 60 * 1000) return 0;
+        lastReconcile = Date.now();
+        let closed = 0;
+        // 只处理非进行中的条目：进行中的通常还有 agent 在推进
+        for (const item of state().items.filter((todo) => isOpen(todo) && statusOf(todo) !== "active")) {
+            if (item.form && !item.form.answer?.at) continue;
+            const prs = (item.links || []).map((link) => parsePrLink(link.url)).filter(Boolean);
+            if (!prs.length) continue;
+            let allMerged = true;
+            for (const pr of prs) {
+                if (!(await prMerged(pr))) {
+                    allMerged = false;
+                    break;
+                }
+            }
+            if (!allMerged) continue;
+            todos.Set({ items: state().items.map((entry) => (entry.id === item.id ? patchTodo(entry, { status: "done" }) : entry)) });
+            closed++;
+        }
+        if (closed) {
+            changed.Fire();
+            Toast?.Info?.(`自动关闭 ${closed} 条待验收`, "关联 PR 已全部合并（可在完成历史里恢复）");
+        }
+        return closed;
     }
 
     function summarizeSession(session) {
@@ -1920,6 +1990,24 @@ module.exports = plugin.defineWindow((ctx) => {
                     ui.text(current ? `当前：${current}` : "当前：服务器默认", { size: 11, color: "text-weak", grow: 1, minW: 0, truncate: true }),
                     ui.button({ text: "关闭", size: "small", variant: "ghost", onPress: () => Dialog.Close() }),
                 ]),
+                ui.col({ key: "settings-auto-reconcile", w: "full", gap: 4, shrink: false }, [
+                    ui.row({ align: "center", gap: 8, w: "full" }, [
+                        ui.col({ grow: 1, minW: 0, gap: 1 }, [
+                            ui.text("自动核对并关闭", { size: 12, weight: "medium" }),
+                            ui.text(
+                                "关联的 PR 全部已合并、且没有待回答表单时，自动把条目标记为已完成（可在完成历史里恢复）",
+                                { size: 10, color: "text-weaker", wrap: true },
+                            ),
+                        ]),
+                        ui.switch({
+                            key: "auto-reconcile", checked: autoReconcileOn.Get(),
+                            onChange: (event) => {
+                                autoReconcileOn.Set(Boolean(event?.checked));
+                                if (event?.checked) void autoReconcile(true);
+                            },
+                        }),
+                    ]),
+                ]),
             ]);
         }),
     });
@@ -2050,6 +2138,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     else scanChanged.Fire();
                     void ingestDigest();
                     void cleanupAttachments();
+                    void autoReconcile();
                 }
             } catch (error) {
                 // 面板状态不可读时跳过本轮
@@ -2067,4 +2156,5 @@ module.exports = plugin.defineWindow((ctx) => {
     void ingestDigest(true);
     void ensureDigestAutomation();
     void cleanupAttachments(true);
+    void autoReconcile();
 });

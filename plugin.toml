@@ -1,6 +1,6 @@
 id = "butler"
 name = "Butler 管家"
-version = "0.16.1"
+version = "0.17.0"
 contract = "1.15"
 description = "跨会话待办工作台：优先级待办清单 + 会话健康扫描"
 homepage = "https://github.com/guolong123"
@@ -41,3 +41,6 @@ name = "butler-exempt"
 
 [[stores]]
 name = "butler-model"
+
+[[stores]]
+name = "butler-auto-reconcile"
