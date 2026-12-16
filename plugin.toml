@@ -1,10 +1,12 @@
 id = "butler"
 name = "Butler 管家"
-version = "0.17.0"
+version = "0.17.1"
 contract = "1.15"
-description = "跨会话待办工作台：优先级待办清单 + 会话健康扫描"
+description = "跨会话待验收工作台：项目分组看板、状态流转、会话健康扫描、附件与 agent 协作"
 homepage = "https://github.com/guolong123"
 license = "MIT"
+# Rune 1.20+ 能力门控：进程（附件/agent 同步）、网络（PR 核对/附件下载）、服务器写操作（看板 API 调用）
+capabilities = ["process", "network", "server-write"]
 
 [[stores]]
 name = "butler-todos"
