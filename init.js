@@ -5,7 +5,7 @@ const { registerButlerTools } = require("./tools");
 const { SKILL_VERSION, utf8ToBase64, installCommand } = require("./skill");
 const { AGENT_VERSION, AGENT_NAME, installCommand: agentInstallCommand } = require("./agent");
 
-const version = "0.17.2";
+const version = "0.17.3";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -450,7 +450,17 @@ module.exports = plugin.defineWindow((ctx) => {
     const execState = new Map();
     const BUTLER_WRITE = /butler_(add|update|done|remove)/;
     const REPORT_COOLDOWN_MS = 5 * 60 * 1000;
-    const lastReport = new Map();
+    // 去重记录放 Store：多个窗口或多个插件实例共享，重载后也不会重复回报
+    const reportLog = Store.Value("butler-report-log", {});
+
+    function claimReportSlot(sessionID, nowMs) {
+        const log = reportLog.Get() || {};
+        if (nowMs - Number(log[sessionID] || 0) < REPORT_COOLDOWN_MS) return false;
+        const entries = Object.entries({ ...log, [sessionID]: nowMs })
+            .sort((a, b) => b[1] - a[1]).slice(0, 50);
+        reportLog.Set(Object.fromEntries(entries));
+        return true;
+    }
 
     function execOf(sessionID) {
         if (!execState.has(sessionID)) execState.set(sessionID, { butler: false, tools: [] });
@@ -538,26 +548,45 @@ module.exports = plugin.defineWindow((ctx) => {
         Toast?.Info?.(next[sessionID] ? "已豁免：不再转发给管家" : "已取消豁免：恢复转发", sessionID);
     }
 
-    // 会话所在服务器的地址：跨节点时管家查询/续接会话必须带上它
+    // 服务器 key -> 可访问的地址（跨节点时管家查询/续接会话必须带上它）
+    function endpointOf(serverId) {
+        try {
+            if (!serverId) return "";
+            return Servers?.Endpoint?.(serverId)?.url || serverId;
+        } catch (error) {
+            return serverId || "";
+        }
+    }
+
     function serverLabel(sessionID) {
         try {
-            const serverId = Sessions.Get(sessionID)?.serverId;
-            if (!serverId) return "";
-            const endpoint = Servers?.Endpoint?.(serverId)?.url;
-            return endpoint || serverId;
+            return endpointOf(Sessions.Get(sessionID)?.serverId);
         } catch (error) {
             return "";
+        }
+    }
+
+    async function sessionExists(sessionID, server) {
+        try {
+            const response = await Server.RequestAsync(
+                "GET", `/api/session/${Server.EncodeUri(sessionID)}`,
+                undefined, { server, timeout: 10 },
+            );
+            return Boolean(response?.ok);
+        } catch (error) {
+            return false;
         }
     }
 
     // 用户消息也算一种「待判定」事件：通知管家，但明确说明这不是发给它的任务
     const lastUserNotified = new Map();
 
-    async function notifyButlerUserMessage(butler, sessionID) {
+    async function notifyButlerUserMessage(butler, sessionID, eventServer) {
         if (isSubagentSession(sessionID)) return;
-        // 查消息要用会话所属的 server（跨节点时管家 server 上查不到）
-        const server = serverLabel(sessionID) ? (Sessions.Get(sessionID)?.serverId || butler.server || serverKey()) : (butler.server || serverKey());
-        const text = await lastUserText(sessionID, server);
+        // 读消息用会话所在的 server；发给管家必须用管家所在的 server
+        const readServer = eventServer || Sessions.Get(sessionID)?.serverId || butler.server || serverKey();
+        const butlerServer = butler.server || serverKey();
+        const text = await lastUserText(sessionID, readServer);
         if (!text) return;
         // 看板内部消息（回答/回复）与管家的派活简报不算用户新任务；子会话的注入消息也不是用户发的
         if (/^【(看板|任务|worker 回报)/.test(text)) return;
@@ -570,7 +599,7 @@ module.exports = plugin.defineWindow((ctx) => {
         const excerpt = text.length > 500 ? `${text.slice(0, 500)}…` : text;
         const message = [
             `【用户消息】用户向会话「${title}」${repo ? `（${repo}）` : ""}发送了一条消息。`,
-            `会话：${sessionID}${serverLabel(sessionID) ? `（server: ${serverLabel(sessionID)}）` : ""}`,
+            `会话：${sessionID}（server: ${endpointOf(readServer)}）`,
             "",
             "内容（截取）：",
             excerpt,
@@ -583,28 +612,29 @@ module.exports = plugin.defineWindow((ctx) => {
             "4. 纯闲聊、已有条目完全覆盖、或无需你跟进 → 忽略，不打扰用户。",
         ].join("\n");
         try {
-            await Server.RequestAsync("POST", `/api/session/${Server.EncodeUri(butler.id)}/prompt`, { text: message }, { server, timeout: 15 });
+            await Server.RequestAsync("POST", `/api/session/${Server.EncodeUri(butler.id)}/prompt`, { text: message }, { server: butlerServer, timeout: 15 });
         } catch (error) {
             // 通知失败时静默
         }
     }
 
-    async function reportToButler(butler, sessionID, outcome, tools) {
+    async function reportToButler(butler, sessionID, outcome, tools, eventServer) {
         const info = Sessions.Get(sessionID);
         const title = info?.title || sessionID;
         const repo = repoOf(info?.directory || "");
         const shown = tools.slice(0, 6).join(", ") + (tools.length > 6 ? " …" : "");
-        const sessionServer = Sessions.Get(sessionID)?.serverId;
-        const server = sessionServer || butler.server || serverKey();
+        // 读消息用会话所在的 server（事件来源优先）；发给管家必须用管家所在的 server
+        const readServer = eventServer || info?.serverId || butler.server || serverKey();
+        const butlerServer = butler.server || serverKey();
         const [reply, userInput] = await Promise.all([
-            lastAssistantText(sessionID, server),
-            lastUserText(sessionID, server),
+            lastAssistantText(sessionID, readServer),
+            lastUserText(sessionID, readServer),
         ]);
         const excerpt = reply ? (reply.length > 600 ? `…${reply.slice(-600)}` : reply) : "";
         const userExcerpt = userInput ? (userInput.length > 500 ? `${userInput.slice(0, 500)}…` : userInput) : "";
         const text = [
             `【worker 回报】${title}${repo ? ` · ${repo}` : ""} · ${outcome}`,
-            `会话：${sessionID}${sessionServer ? `（server: ${serverLabel(sessionID) || sessionServer}）` : ""}`,
+            `会话：${sessionID}（server: ${endpointOf(readServer)}）`,
             `本轮工具：${tools.length ? `${shown}（${tools.length} 个）` : "无"}`,
             "",
             "最近用户输入（截取）：",
@@ -622,7 +652,7 @@ module.exports = plugin.defineWindow((ctx) => {
             "   - 确实没有新的用户动作 → 忽略，不打扰用户。",
         ].join("\n");
         try {
-            await Server.RequestAsync("POST", `/api/session/${Server.EncodeUri(butler.id)}/prompt`, { text }, { server, timeout: 15 });
+            await Server.RequestAsync("POST", `/api/session/${Server.EncodeUri(butler.id)}/prompt`, { text }, { server: butlerServer, timeout: 15 });
         } catch (error) {
             // 汇报失败时静默
         }
@@ -639,7 +669,7 @@ module.exports = plugin.defineWindow((ctx) => {
             // 用户刚发出消息：让管家判定是否需要看板跟踪（明确告知不是发给管家的）
             const butler = butlerSession.Get();
             if (watchExec.Get() && butler?.id && butler.id !== sessionID && !isExempt(sessionID)) {
-                void notifyButlerUserMessage(butler, sessionID);
+                void notifyButlerUserMessage(butler, sessionID, ev?.serverId || undefined);
             }
         } else if (type === "session.tool.input.started") {
             const name = String(ev?.data?.name || "");
@@ -653,14 +683,18 @@ module.exports = plugin.defineWindow((ctx) => {
             const outcome = type.split(".").pop();
             const butler = butlerSession.Get();
             const now = Date.now();
-            const deliver = watchExec.Get() && butler?.id && butler.id !== sessionID
+            const eventServer = ev?.serverId || undefined;
+            // 会话必须真实存在（在事件来源 server 上查），否则不回报，避免幽灵会话刷屏
+            const exists = watchExec.Get() && butler?.id && butler.id !== sessionID
+                ? await sessionExists(sessionID, eventServer || butler.server || serverKey())
+                : false;
+            const deliver = exists
                 && !isExempt(sessionID)
                 && !isSubagentSession(sessionID)
-                && now - (lastReport.get(sessionID) || 0) > REPORT_COOLDOWN_MS
-                && await watchedSession(sessionID);
+                && await watchedSession(sessionID)
+                && claimReportSlot(sessionID, now);
             if (deliver) {
-                lastReport.set(sessionID, now);
-                void reportToButler(butler, sessionID, outcome, state.tools);
+                void reportToButler(butler, sessionID, outcome, state.tools, eventServer);
             }
             state.butler = false;
             state.tools = [];
