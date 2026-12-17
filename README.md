@@ -88,6 +88,7 @@
 
 ## 更新日志
 
+- **v0.17.2**：跨节点会话支持——回报/通知带上会话所属 server 地址，插件用对应 server 查消息；butler CLI 新增 `--server`（spawn/wait/stop 均按 job 记录的 server 调用）；skill 3.11.0
 - **v0.17.1**：适配 Rune 1.20 能力门控——plugin.toml 声明 `capabilities = ["process", "network", "server-write"]`，修复升级 dev 版后插件加载失败
 - **v0.17.0**：自动核对并关闭——定时核对条目关联的 PR（GitHub/Gitee API），全部已合并且无待答表单时自动标记完成（时间线可追溯、可在完成历史恢复）；设置弹窗可开关
 - **v0.16.1**：表单选项末尾固定追加「其它」并允许自行输入（单选/多选；已选其它时必须补充内容才能提交）

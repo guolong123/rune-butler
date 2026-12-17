@@ -5,7 +5,7 @@ const { registerButlerTools } = require("./tools");
 const { SKILL_VERSION, utf8ToBase64, installCommand } = require("./skill");
 const { AGENT_VERSION, AGENT_NAME, installCommand: agentInstallCommand } = require("./agent");
 
-const version = "0.17.1";
+const version = "0.17.2";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -18,7 +18,7 @@ const ATTACH_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const ATTACH_MAX_TOTAL_MB = 500;
 
 module.exports = plugin.defineWindow((ctx) => {
-    const { Layout, Server, Sessions, System, Tabs, Toast, Dialog, Process, App, Workspace, Http, Models } = ctx.services;
+    const { Layout, Server, Sessions, Servers, System, Tabs, Toast, Dialog, Process, App, Workspace, Http, Models } = ctx.services;
     const { Store } = ctx.services;
     const todos = Store.Value("butler-todos", { items: [] });
     const pinned = Store.Value("butler-pinned", true);
@@ -538,12 +538,25 @@ module.exports = plugin.defineWindow((ctx) => {
         Toast?.Info?.(next[sessionID] ? "已豁免：不再转发给管家" : "已取消豁免：恢复转发", sessionID);
     }
 
+    // 会话所在服务器的地址：跨节点时管家查询/续接会话必须带上它
+    function serverLabel(sessionID) {
+        try {
+            const serverId = Sessions.Get(sessionID)?.serverId;
+            if (!serverId) return "";
+            const endpoint = Servers?.Endpoint?.(serverId)?.url;
+            return endpoint || serverId;
+        } catch (error) {
+            return "";
+        }
+    }
+
     // 用户消息也算一种「待判定」事件：通知管家，但明确说明这不是发给它的任务
     const lastUserNotified = new Map();
 
     async function notifyButlerUserMessage(butler, sessionID) {
         if (isSubagentSession(sessionID)) return;
-        const server = butler.server || serverKey();
+        // 查消息要用会话所属的 server（跨节点时管家 server 上查不到）
+        const server = serverLabel(sessionID) ? (Sessions.Get(sessionID)?.serverId || butler.server || serverKey()) : (butler.server || serverKey());
         const text = await lastUserText(sessionID, server);
         if (!text) return;
         // 看板内部消息（回答/回复）与管家的派活简报不算用户新任务；子会话的注入消息也不是用户发的
@@ -557,7 +570,7 @@ module.exports = plugin.defineWindow((ctx) => {
         const excerpt = text.length > 500 ? `${text.slice(0, 500)}…` : text;
         const message = [
             `【用户消息】用户向会话「${title}」${repo ? `（${repo}）` : ""}发送了一条消息。`,
-            `会话：${sessionID}`,
+            `会话：${sessionID}${serverLabel(sessionID) ? `（server: ${serverLabel(sessionID)}）` : ""}`,
             "",
             "内容（截取）：",
             excerpt,
@@ -581,7 +594,8 @@ module.exports = plugin.defineWindow((ctx) => {
         const title = info?.title || sessionID;
         const repo = repoOf(info?.directory || "");
         const shown = tools.slice(0, 6).join(", ") + (tools.length > 6 ? " …" : "");
-        const server = butler.server || serverKey();
+        const sessionServer = Sessions.Get(sessionID)?.serverId;
+        const server = sessionServer || butler.server || serverKey();
         const [reply, userInput] = await Promise.all([
             lastAssistantText(sessionID, server),
             lastUserText(sessionID, server),
@@ -590,7 +604,7 @@ module.exports = plugin.defineWindow((ctx) => {
         const userExcerpt = userInput ? (userInput.length > 500 ? `${userInput.slice(0, 500)}…` : userInput) : "";
         const text = [
             `【worker 回报】${title}${repo ? ` · ${repo}` : ""} · ${outcome}`,
-            `会话：${sessionID}`,
+            `会话：${sessionID}${sessionServer ? `（server: ${serverLabel(sessionID) || sessionServer}）` : ""}`,
             `本轮工具：${tools.length ? `${shown}（${tools.length} 个）` : "无"}`,
             "",
             "最近用户输入（截取）：",
@@ -600,7 +614,7 @@ module.exports = plugin.defineWindow((ctx) => {
             ...(excerpt ? [excerpt] : []),
             "",
             "请按步骤处理，不要跳过：",
-            "1. 查会话：需要更多上下文时，用 `opencode api get \"/api/session/<会话ID>/message?type=user&order=desc&limit=1\"`（用户输入）或 `type=assistant`（回复）读全文，或在 Rune 打开该会话。",
+            "1. 查会话：需要更多上下文时，用 `opencode api get \"/api/session/<会话ID>/message?type=user&order=desc&limit=1\" --server <server>`（用户输入）或 `type=assistant`（回复）读全文。**--server 必须用上面括号里的地址**（跨节点时不带会查不到）；也可以在 Rune 打开该会话。",
             "2. 判定：先对照「最近用户输入」检查用户的要求是否都已满足，再提取「结论 / 遗留问题 / 等用户决定的问题」。worker 说「无用户动作」不等于真没有：用户输入里还有未完成的请求（如「重启后要能自动恢复」「帮我确认 X」）→ 必须登记。",
             "3. 登记或更新看板：",
             "   - 有等用户决定的问题或未完成的用户请求 → butler_add（标题写问题，detail 写背景和选项，尽量带 form: single/multi/text，links 关联 PR/文档）",
