@@ -5,7 +5,7 @@ const { registerButlerTools } = require("./tools");
 const { SKILL_VERSION, utf8ToBase64, installCommand } = require("./skill");
 const { AGENT_VERSION, AGENT_NAME, installCommand: agentInstallCommand } = require("./agent");
 
-const version = "0.17.3";
+const version = "0.18.0";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -32,6 +32,8 @@ module.exports = plugin.defineWindow((ctx) => {
     const butlerSession = Store.Value("butler-session", null);
     // 管家豁免：这些会话的消息与回报不再转发给管家
     const exempt = Store.Value("butler-exempt", {});
+    // 按服务节点豁免：key 为 ServerInfo.key 或地址（http://host:port）
+    const exemptServers = Store.Value("butler-exempt-servers", {});
     // 派活新建会话时使用的默认模型（provider/model），空 = 服务器默认
     const modelPref = Store.Value("butler-model", "");
     // 自动核对：关联 PR 全部合并且无待答表单时自动关闭条目
@@ -538,6 +540,26 @@ module.exports = plugin.defineWindow((ctx) => {
         return Boolean(sessionID && exempt.Get()?.[sessionID]);
     }
 
+    // 节点级豁免：匹配 ServerInfo.key 或该节点的地址
+    function isExemptServer(serverId) {
+        if (!serverId) return false;
+        const map = exemptServers.Get() || {};
+        if (map[serverId]) return true;
+        const endpoint = endpointOf(serverId);
+        return Boolean(endpoint && map[endpoint]);
+    }
+
+    // 会话豁免与节点豁免叠加：任一命中即不转发
+    function isSuppressed(sessionID, eventServer) {
+        if (isExempt(sessionID)) return true;
+        if (isExemptServer(eventServer)) return true;
+        try {
+            return isExemptServer(Sessions.Get(sessionID)?.serverId);
+        } catch (error) {
+            return false;
+        }
+    }
+
     function toggleExempt(sessionID) {
         if (!sessionID) return;
         const current = exempt.Get() || {};
@@ -546,6 +568,16 @@ module.exports = plugin.defineWindow((ctx) => {
         else next[sessionID] = true;
         exempt.Set(next);
         Toast?.Info?.(next[sessionID] ? "已豁免：不再转发给管家" : "已取消豁免：恢复转发", sessionID);
+    }
+
+    function setExemptServer(serverId, on) {
+        if (!serverId) return;
+        const current = exemptServers.Get() || {};
+        const next = { ...current };
+        if (on) next[serverId] = true;
+        else delete next[serverId];
+        exemptServers.Set(next);
+        Toast?.Info?.(on ? "节点已豁免：该节点的消息不再转发" : "节点已恢复转发", endpointOf(serverId));
     }
 
     // 服务器 key -> 可访问的地址（跨节点时管家查询/续接会话必须带上它）
@@ -668,7 +700,7 @@ module.exports = plugin.defineWindow((ctx) => {
             state.tools = [];
             // 用户刚发出消息：让管家判定是否需要看板跟踪（明确告知不是发给管家的）
             const butler = butlerSession.Get();
-            if (watchExec.Get() && butler?.id && butler.id !== sessionID && !isExempt(sessionID)) {
+            if (watchExec.Get() && butler?.id && butler.id !== sessionID && !isSuppressed(sessionID, ev?.serverId)) {
                 void notifyButlerUserMessage(butler, sessionID, ev?.serverId || undefined);
             }
         } else if (type === "session.tool.input.started") {
@@ -689,7 +721,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 ? await sessionExists(sessionID, eventServer || butler.server || serverKey())
                 : false;
             const deliver = exists
-                && !isExempt(sessionID)
+                && !isSuppressed(sessionID, eventServer)
                 && !isSubagentSession(sessionID)
                 && await watchedSession(sessionID)
                 && claimReportSlot(sessionID, now);
@@ -2004,13 +2036,22 @@ module.exports = plugin.defineWindow((ctx) => {
         id: "settings",
         title: "管家设置",
         size: "normal",
-        render: (view) => view.Memo("butler-settings", `${modelPref.Version()}:${todos.Version()}`, () => {
+        render: (view) => view.Memo("butler-settings", `${modelPref.Version()}:${todos.Version()}:${exemptServers.Version()}`, () => {
             let models = [];
             try {
                 models = Models?.List?.() || [];
             } catch (error) {
                 models = [];
             }
+            let servers = [];
+            try {
+                servers = Servers?.List?.() || [];
+            } catch (error) {
+                servers = [];
+            }
+            const exemptMap = exemptServers.Get() || {};
+            const knownServers = new Set(servers.map((server) => server.key));
+            const extraExempt = Object.keys(exemptMap).filter((key) => !knownServers.has(key));
             const current = modelPref.Get() || "";
             const options = [
                 { value: "", label: "不指定（服务器默认）" },
@@ -2055,6 +2096,28 @@ module.exports = plugin.defineWindow((ctx) => {
                             },
                         }),
                     ]),
+                ]),
+                ui.col({ key: "settings-exempt-servers", w: "full", gap: 4, shrink: false }, [
+                    ui.text("节点豁免", { size: 12, weight: "medium" }),
+                    ui.text(
+                        "豁免的节点上所有会话的消息与回报都不再转发给管家；与按会话豁免叠加（任一命中即豁免）。",
+                        { size: 10, color: "text-weaker", wrap: true },
+                    ),
+                    ...servers.map((server) => ui.row({ key: `exempt-srv-${server.key}`, align: "center", gap: 8, w: "full" }, [
+                        ui.col({ grow: 1, minW: 0, gap: 1 }, [
+                            ui.text(server.name, { size: 11, color: "text", truncate: true }),
+                            ui.text(endpointOf(server.key), { size: 10, color: "text-weaker", truncate: true }),
+                        ]),
+                        ui.switch({
+                            key: `exempt-srv-sw-${server.key}`, checked: isExemptServer(server.key),
+                            onChange: (event) => setExemptServer(server.key, Boolean(event?.checked)),
+                        }),
+                    ])),
+                    ...extraExempt.map((key) => ui.row({ key: `exempt-extra-${key}`, align: "center", gap: 8, w: "full" }, [
+                        ui.text(key, { size: 11, color: "text-weak", grow: 1, minW: 0, truncate: true }),
+                        ui.switch({ key: `exempt-extra-sw-${key}`, checked: true, onChange: () => setExemptServer(key, false) }),
+                    ])),
+                    ...(!servers.length && !extraExempt.length ? [ui.text("没有已连接的节点", { size: 10, color: "text-weaker" })] : []),
                 ]),
             ]);
         }),
