@@ -5,7 +5,7 @@ const { registerButlerTools } = require("./tools");
 const { SKILL_VERSION, utf8ToBase64, installCommand } = require("./skill");
 const { AGENT_VERSION, AGENT_NAME, installCommand: agentInstallCommand } = require("./agent");
 
-const version = "0.18.1";
+const version = "0.18.2";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -207,10 +207,11 @@ module.exports = plugin.defineWindow((ctx) => {
         if (!autoReconcileOn.Get()) return 0;
         if (!force && Date.now() - lastReconcile < 60 * 60 * 1000) return 0;
         lastReconcile = Date.now();
-        let closed = 0;
         // 只处理非进行中的条目：进行中的通常还有 agent 在推进
-        for (const item of state().items.filter((todo) => isOpen(todo) && statusOf(todo) !== "active")) {
-            if (item.form && !item.form.answer?.at) continue;
+        const candidates = state().items.filter((todo) => isOpen(todo) && statusOf(todo) !== "active"
+            && !(todo.form && !todo.form.answer?.at));
+        const mergedIds = [];
+        for (const item of candidates) {
             const prs = (item.links || []).map((link) => parsePrLink(link.url)).filter(Boolean);
             if (!prs.length) continue;
             let allMerged = true;
@@ -220,15 +221,15 @@ module.exports = plugin.defineWindow((ctx) => {
                     break;
                 }
             }
-            if (!allMerged) continue;
-            todos.Set({ items: state().items.map((entry) => (entry.id === item.id ? patchTodo(entry, { status: "done" }) : entry)) });
-            closed++;
+            if (allMerged) mergedIds.push(item.id);
         }
-        if (closed) {
-            changed.Fire();
-            Toast?.Info?.(`自动关闭 ${closed} 条待验收`, "关联 PR 已全部合并（可在完成历史里恢复）");
-        }
-        return closed;
+        if (!mergedIds.length) return 0;
+        // 一次性写入：避免每关闭一条就触发一轮全量重绘
+        const closed = new Set(mergedIds);
+        todos.Set({ items: state().items.map((entry) => (closed.has(entry.id) ? patchTodo(entry, { status: "done" }) : entry)) });
+        changed.Fire();
+        Toast?.Info?.(`自动关闭 ${mergedIds.length} 条待验收`, "关联 PR 已全部合并（可在完成历史里恢复）");
+        return mergedIds.length;
     }
 
     function summarizeSession(session) {
@@ -2036,7 +2037,7 @@ module.exports = plugin.defineWindow((ctx) => {
         id: "settings",
         title: "管家设置",
         size: "normal",
-        render: (view) => view.Memo("butler-settings", `${modelPref.Version()}:${todos.Version()}:${exemptServers.Version()}`, () => {
+        render: (view) => view.Memo("butler-settings", `${modelPref.Version()}:${todos.Version()}:${exemptServers.Version()}:${autoReconcileOn.Version()}`, () => {
             let models = [];
             try {
                 models = Models?.List?.() || [];
@@ -2091,8 +2092,10 @@ module.exports = plugin.defineWindow((ctx) => {
                         ui.switch({
                             key: "auto-reconcile", checked: autoReconcileOn.Get(),
                             onChange: (event) => {
-                                autoReconcileOn.Set(Boolean(event?.checked));
-                                if (event?.checked) void autoReconcile(true);
+                                const on = Boolean(event?.checked);
+                                autoReconcileOn.Set(on);
+                                // 核对会发网络请求：延迟执行，避免点开关时卡住
+                                if (on) task.defer(() => void autoReconcile(true));
                             },
                         }),
                     ]),
