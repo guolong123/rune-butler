@@ -5,7 +5,7 @@ const { registerButlerTools } = require("./tools");
 const { SKILL_VERSION, utf8ToBase64, installCommand } = require("./skill");
 const { AGENT_VERSION, AGENT_NAME, installCommand: agentInstallCommand } = require("./agent");
 
-const version = "0.18.0";
+const version = "0.18.1";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -1695,8 +1695,8 @@ module.exports = plugin.defineWindow((ctx) => {
                 ]),
                 ui.button({ text: "刷新", size: "small", variant: "ghost", onPress: () => void scan() }),
                 ui.button({
-                    text: "模型", size: "small", variant: "ghost",
-                    help: modelPref.Get() ? `派活默认模型：${modelPref.Get()}` : "派活默认模型：服务器默认",
+                    text: "设置", size: "small", variant: "ghost",
+                    help: modelPref.Get() ? `设置（派活默认模型：${modelPref.Get()}）` : "设置：模型、自动核对、节点豁免",
                     onPress: () => Dialog.Open("settings"),
                 }),
                 ui.button({
