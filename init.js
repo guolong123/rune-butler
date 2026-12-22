@@ -5,7 +5,7 @@ const { registerButlerTools } = require("./tools");
 const { SKILL_VERSION, utf8ToBase64, installCommand } = require("./skill");
 const { AGENT_VERSION, AGENT_NAME, installCommand: agentInstallCommand } = require("./agent");
 
-const version = "0.19.0";
+const version = "0.19.1";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -440,7 +440,12 @@ module.exports = plugin.defineWindow((ctx) => {
         digestRegisteredFor = stamp;
         try {
             const existing = await request("GET", "/api/experimental/automation", undefined, 10, server);
-            if ((Array.isArray(existing) ? existing : []).some((item) => item.name === DIGEST_AUTOMATION)) return;
+            const mine = (Array.isArray(existing) ? existing : []).filter((item) => item.name === DIGEST_AUTOMATION);
+            if (mine.some((item) => item.action?.to?.session === target.id)) return;
+            // 同名但发给了别的会话：删掉重建，保证只看板管家这一处
+            for (const item of mine) {
+                await request("DELETE", `/api/experimental/automation/${Server.EncodeUri(item.id)}`, undefined, 10, server);
+            }
             await request("POST", "/api/experimental/automation", {
                 sessionID: target.id,
                 name: DIGEST_AUTOMATION,
@@ -543,7 +548,10 @@ module.exports = plugin.defineWindow((ctx) => {
                 }
                 return;
             }
-            if (mine.length) return;
+            if (mine.some((item) => item.action?.to?.session === target.id)) return;
+            for (const item of mine) {
+                await request("DELETE", `/api/experimental/automation/${Server.EncodeUri(item.id)}`, undefined, 10, server);
+            }
             await request("POST", "/api/experimental/automation", {
                 sessionID: target.id,
                 name: WEEKLY_AUTOMATION,
