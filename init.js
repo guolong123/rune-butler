@@ -5,7 +5,7 @@ const { registerButlerTools } = require("./tools");
 const { SKILL_VERSION, utf8ToBase64, installCommand } = require("./skill");
 const { AGENT_VERSION, AGENT_NAME, installCommand: agentInstallCommand } = require("./agent");
 
-const version = "0.20.1";
+const version = "0.20.2";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -1628,11 +1628,8 @@ module.exports = plugin.defineWindow((ctx) => {
     const attachToggled = ctx.CreateSignal();
     const formState = new Map();
     const formChanged = ctx.CreateSignal();
-    // 编辑器内容变化时立即重绘弹窗，否则输入要等下一次重绘才显示
-    replyEditor.Changed.Connect(() => formChanged.Fire());
-    formTextEditor.Changed.Connect(() => formChanged.Fire());
-    formOtherEditor.Changed.Connect(() => formChanged.Fire());
-    attachEditor.Changed.Connect(() => formChanged.Fire());
+    // 注意：不要把编辑器的 Changed 接进弹窗重绘。新版 Rune 的输入框由宿主原生渲染，
+    // 每次按键重绘整个弹窗反而会打断输入（表现为无法输入）。
     // 选项列表末尾固定追加的「其它」：允许用户自己输入
     const OTHER_OPTION = "其它";
 
