@@ -5,7 +5,7 @@ const { registerButlerTools } = require("./tools");
 const { SKILL_VERSION, utf8ToBase64, installCommand } = require("./skill");
 const { AGENT_VERSION, AGENT_NAME, installCommand: agentInstallCommand } = require("./agent");
 
-const version = "0.20.5";
+const version = "0.20.6";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -1814,12 +1814,11 @@ module.exports = plugin.defineWindow((ctx) => {
                     : ui.checkbox({ key: `opt-${todo.id}-__other`, text: OTHER_OPTION, checked: otherChecked, disabled: answered, onChange: onChangeOther }));
             }
             if (!answered && fstate.choices.has(OTHER_OPTION)) {
-                // 依赖 Editor.Version：输入即时回显，但只重算这一个输入框
-                rows.push(view.Memo(`form-other-field-${todo.id}`, `${formOtherEditor.Version()}:${fieldTick.formOther.Version()}`, () => ui.field({
+                rows.push(ui.field({
                     key: `form-other-${todo.id}`, editor: formOtherEditor,
                     placeholder: "其它内容…（补充后点「提交回答」）",
-                    w: "full", multiline: true, h: 36,
-                })));
+                    w: "full",
+                }));
             }
         } else if (!answered) {
             // 与「回复管家」输入框同配置：Rune 弹窗内单行 ui.field 无法输入，
@@ -2058,7 +2057,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     ]),
                     ui.text(todo.title, { size: 15, weight: "semibold", wrap: true }),
                 ])),
-                view.Memo("detail-scroll", `${todos.Version()}:${todo.id}:${formChanged.Version()}:${attachToggled.Version()}`, () => ui.col({ key: "detail-scroll", w: "full", grow: 1, minH: 0, gap: 10, scrollY: true }, [
+                ui.col({ key: "detail-scroll", w: "full", grow: 1, minH: 0, gap: 10, scrollY: true }, [
                     ...(todo.detail ? [ui.markdown({
                         key: "detail-body", source: todo.detail, size: 12, w: "full",
                         selectable: true, pad: 10, fill: "bg-weak", radius: 6, shrink: false,
@@ -2107,11 +2106,11 @@ module.exports = plugin.defineWindow((ctx) => {
                         ])),
                         ...(attachmentsSupported() ? (attachExpanded.has(todo.id) ? [
                             ui.text("导入文件到本地附件目录（不是回复框）：填完整路径", { size: 10, color: "text-weaker", wrap: true }),
-                            view.Memo(`attach-field-${todo.id}`, `${attachEditor.Version()}:${fieldTick.attach.Version()}`, () => ui.field({
+                            ui.field({
                                 key: `attach-entry-${todo.id}`, editor: attachEditor,
                                 placeholder: "/data/report.html",
-                                w: "full", multiline: true, h: 36,
-                            })),
+                                w: "full",
+                            }),
                             ui.row({ justify: "end", gap: 6, w: "full", shrink: false }, [
                                 ui.button({
                                     text: "取消", size: "small", variant: "ghost",
@@ -2152,7 +2151,7 @@ module.exports = plugin.defineWindow((ctx) => {
                         ]),
                         ...timeline.map((entry, index) => historyRow(todo, entry, index)).reverse(),
                     ]),
-                ])),
+                ]),
 
                 // 回复框：不放 Memo，保持原生输入行为
                 ui.col({ key: "reply-box", w: "full", gap: 4, shrink: false }, [
