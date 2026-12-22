@@ -5,7 +5,7 @@ const { registerButlerTools } = require("./tools");
 const { SKILL_VERSION, utf8ToBase64, installCommand } = require("./skill");
 const { AGENT_VERSION, AGENT_NAME, installCommand: agentInstallCommand } = require("./agent");
 
-const version = "0.20.3";
+const version = "0.20.4";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -1765,7 +1765,7 @@ module.exports = plugin.defineWindow((ctx) => {
         ]);
     }
 
-    function renderForm(todo) {
+    function renderForm(todo, view) {
         const form = todo.form;
         if (!form) return null;
         const fstate = formStateOf(todo.id);
@@ -1802,21 +1802,22 @@ module.exports = plugin.defineWindow((ctx) => {
                     : ui.checkbox({ key: `opt-${todo.id}-__other`, text: OTHER_OPTION, checked: otherChecked, disabled: answered, onChange: onChangeOther }));
             }
             if (!answered && fstate.choices.has(OTHER_OPTION)) {
-                rows.push(ui.field({
+                // 依赖 Editor.Version：输入即时回显，但只重算这一个输入框
+                rows.push(view.Memo(`form-other-field-${todo.id}`, formOtherEditor.Version(), () => ui.field({
                     key: `form-other-${todo.id}`, editor: formOtherEditor,
                     placeholder: "其它内容…（补充后点「提交回答」）",
                     w: "full", multiline: true, h: 36,
-                }));
+                })));
             }
         } else if (!answered) {
             // 与「回复管家」输入框同配置：Rune 弹窗内单行 ui.field 无法输入，
             // 多行（code_field 路径）已验证可用。Mod+Enter 直接提交。
-            rows.push(ui.field({
+            rows.push(view.Memo(`form-text-field-${todo.id}`, formTextEditor.Version(), () => ui.field({
                 key: `form-text-${todo.id}`, editor: formTextEditor,
                 placeholder: "输入回答…（Mod+Enter 提交）",
                 w: "full", multiline: true, h: 48,
                 onSubmit: () => void submitForm(todo),
-            }));
+            })));
         }
         rows.push(ui.row({ justify: "end", gap: 8, w: "full", shrink: false }, [
             ...(answered
@@ -1915,11 +1916,11 @@ module.exports = plugin.defineWindow((ctx) => {
                 : ui.col({ key: "butler-analytics", gap: 8, w: "full" }, analyticsCards);
 
             const addRow = ui.row({ key: "butler-add", align: "center", gap: 6, w: "full", shrink: false }, [
-                ui.field({
+                view.Memo("add-entry-field", entry.Version(), () => ui.field({
                     key: "butler-add-entry", editor: entry, label: "新增事项",
                     placeholder: "新增事项标题（回车添加，默认「计划」状态）",
                     w: wide ? 420 : Math.max(160, width - 140), size: "small",
-                }),
+                })),
                 ui.button({ text: "添加", size: "small", onPress: addTodo }),
             ]);
 
@@ -2090,11 +2091,11 @@ module.exports = plugin.defineWindow((ctx) => {
                         ])),
                         ...(attachmentsSupported() ? (attachExpanded.has(todo.id) ? [
                             ui.text("导入文件到本地附件目录（不是回复框）：填完整路径", { size: 10, color: "text-weaker", wrap: true }),
-                            ui.field({
+                            view.Memo(`attach-field-${todo.id}`, attachEditor.Version(), () => ui.field({
                                 key: `attach-entry-${todo.id}`, editor: attachEditor,
                                 placeholder: "/data/report.html",
                                 w: "full", multiline: true, h: 36,
-                            }),
+                            })),
                             ui.row({ justify: "end", gap: 6, w: "full", shrink: false }, [
                                 ui.button({
                                     text: "取消", size: "small", variant: "ghost",
@@ -2110,7 +2111,7 @@ module.exports = plugin.defineWindow((ctx) => {
                             }),
                         ]) : [ui.text("当前 Rune 版本不支持本地附件", { size: 10, color: "text-weaker" })]),
                     ])] : []),
-                    ...(todo.form ? [renderForm(todo)] : []),
+                    ...(todo.form ? [renderForm(todo, view)] : []),
                     ...(todo.session ? [ui.row({ align: "center", gap: 8, w: "full", shrink: false }, [
                         ui.text("来源会话", { size: 11, color: "text-weaker", shrink: false }),
                         ui.text(todo.session.id, { size: 11, color: "text-weak", grow: 1, minW: 0, truncate: true }),
@@ -2143,7 +2144,7 @@ module.exports = plugin.defineWindow((ctx) => {
                         ...(todo.replies?.length ? [ui.text(`${todo.replies.length} 条`, { size: 10, color: "text-weaker", tabular: true, shrink: false })] : []),
                     ]),
                     // 独立 Memo：看板数据不变时不重建输入框，保持焦点
-                    view.Memo("reply-field", String(todos.Version()), () => ui.field({
+                    view.Memo("reply-field", `${todos.Version()}:${replyEditor.Version()}`, () => ui.field({
                         key: "reply-entry", editor: replyEditor, placeholder: "输入回复…",
                         w: "full", multiline: true, h: 56,
                     })),
