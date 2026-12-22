@@ -5,7 +5,7 @@ const { registerButlerTools } = require("./tools");
 const { SKILL_VERSION, utf8ToBase64, installCommand } = require("./skill");
 const { AGENT_VERSION, AGENT_NAME, installCommand: agentInstallCommand } = require("./agent");
 
-const version = "0.20.4";
+const version = "0.20.5";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -1627,8 +1627,20 @@ module.exports = plugin.defineWindow((ctx) => {
     const attachToggled = ctx.CreateSignal();
     const formState = new Map();
     const formChanged = ctx.CreateSignal();
-    // 注意：不要把编辑器的 Changed 接进弹窗重绘。新版 Rune 的输入框由宿主原生渲染，
-    // 每次按键重绘整个弹窗反而会打断输入（表现为无法输入）。
+    // 输入回显：编辑器变化后必须主动 Fire 才会重绘（Editor.Version 单独不够）。
+    // 每个输入框一个独立信号，只让对应的小 Memo 重算，不重建整个弹窗。
+    const fieldTick = {
+        entry: ctx.CreateSignal(),
+        reply: ctx.CreateSignal(),
+        formText: ctx.CreateSignal(),
+        formOther: ctx.CreateSignal(),
+        attach: ctx.CreateSignal(),
+    };
+    entry.Changed.Connect(() => fieldTick.entry.Fire());
+    replyEditor.Changed.Connect(() => fieldTick.reply.Fire());
+    formTextEditor.Changed.Connect(() => fieldTick.formText.Fire());
+    formOtherEditor.Changed.Connect(() => fieldTick.formOther.Fire());
+    attachEditor.Changed.Connect(() => fieldTick.attach.Fire());
     // 选项列表末尾固定追加的「其它」：允许用户自己输入
     const OTHER_OPTION = "其它";
 
@@ -1803,7 +1815,7 @@ module.exports = plugin.defineWindow((ctx) => {
             }
             if (!answered && fstate.choices.has(OTHER_OPTION)) {
                 // 依赖 Editor.Version：输入即时回显，但只重算这一个输入框
-                rows.push(view.Memo(`form-other-field-${todo.id}`, formOtherEditor.Version(), () => ui.field({
+                rows.push(view.Memo(`form-other-field-${todo.id}`, `${formOtherEditor.Version()}:${fieldTick.formOther.Version()}`, () => ui.field({
                     key: `form-other-${todo.id}`, editor: formOtherEditor,
                     placeholder: "其它内容…（补充后点「提交回答」）",
                     w: "full", multiline: true, h: 36,
@@ -1812,7 +1824,7 @@ module.exports = plugin.defineWindow((ctx) => {
         } else if (!answered) {
             // 与「回复管家」输入框同配置：Rune 弹窗内单行 ui.field 无法输入，
             // 多行（code_field 路径）已验证可用。Mod+Enter 直接提交。
-            rows.push(view.Memo(`form-text-field-${todo.id}`, formTextEditor.Version(), () => ui.field({
+            rows.push(view.Memo(`form-text-field-${todo.id}`, `${formTextEditor.Version()}:${fieldTick.formText.Version()}`, () => ui.field({
                 key: `form-text-${todo.id}`, editor: formTextEditor,
                 placeholder: "输入回答…（Mod+Enter 提交）",
                 w: "full", multiline: true, h: 48,
@@ -1916,7 +1928,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 : ui.col({ key: "butler-analytics", gap: 8, w: "full" }, analyticsCards);
 
             const addRow = ui.row({ key: "butler-add", align: "center", gap: 6, w: "full", shrink: false }, [
-                view.Memo("add-entry-field", entry.Version(), () => ui.field({
+                view.Memo("add-entry-field", `${entry.Version()}:${fieldTick.entry.Version()}`, () => ui.field({
                     key: "butler-add-entry", editor: entry, label: "新增事项",
                     placeholder: "新增事项标题（回车添加，默认「计划」状态）",
                     w: wide ? 420 : Math.max(160, width - 140), size: "small",
@@ -2013,7 +2025,7 @@ module.exports = plugin.defineWindow((ctx) => {
         id: "todo-detail",
         title: "详情",
         size: "x-large",
-        render: (view, props) => view.Memo("todo-detail", `${todos.Version()}:${props?.data?.todoId ?? ""}:${formChanged.Version()}:${attachToggled.Version()}:${exempt.Version()}`, () => {
+        render: (view, props) => {
             const todo = state().items.find((item) => item.id === props?.data?.todoId);
             if (!todo) return ui.col({ pad: 16 }, [ui.text("这条事项已不存在", { color: "text-weak" })]);
             const open = isOpen(todo);
@@ -2023,26 +2035,30 @@ module.exports = plugin.defineWindow((ctx) => {
             const timeline = Array.isArray(todo.history) && todo.history.length
                 ? todo.history
                 : [{ at: todo.createdAt, kind: "create" }];
+            // 不包整窗 Memo：输入框必须暴露在 memo 之外，宿主才会随编辑器变化重绘（原生输入、全选、退格）。
+            // 重内容各自用子 Memo 缓存。
             return ui.col({ key: "detail-root", w: "full", h: "full", gap: 10, pad: 16 }, [
-                ui.row({ align: "center", gap: 8, w: "full", shrink: false }, [
-                    ui.col({ w: 3, h: 14, fill: color, radius: 2, shrink: false }),
-                    statusBadge(todo),
-                    ui.text(projectOf(todo), { size: 11, color: "text-weaker" }),
-                    ui.col({ grow: 1 }),
-                    ui.text(`更新于 ${relTime(todo.updatedAt)}`, { size: 11, color: "text-weaker", tabular: true }),
-                ]),
-                ui.row({ key: "detail-status", align: "center", gap: 6, w: "full", shrink: false }, [
-                    ui.text("状态", { size: 11, color: "text-weaker", shrink: false }),
-                    ...STATUSES.map((next) => ui.button({
-                        text: status === next ? `✓ ${STATUS_LABEL[next]}` : STATUS_LABEL[next],
-                        size: "small",
-                        variant: status === next ? "ghost-muted" : "ghost",
-                        help: next === "done" ? "仅在用户确认完成后使用" : undefined,
-                        onPress: () => { if (status !== next) setStatus(todo.id, next); },
-                    })),
-                ]),
-                ui.text(todo.title, { size: 15, weight: "semibold", wrap: true }),
-                ui.col({ key: "detail-scroll", w: "full", grow: 1, minH: 0, gap: 10, scrollY: true }, [
+                view.Memo("detail-top", `${todos.Version()}:${todo.id}:${exempt.Version()}`, () => ui.col({ key: "detail-top", w: "full", gap: 8, shrink: false }, [
+                    ui.row({ align: "center", gap: 8, w: "full", shrink: false }, [
+                        ui.col({ w: 3, h: 14, fill: color, radius: 2, shrink: false }),
+                        statusBadge(todo),
+                        ui.text(projectOf(todo), { size: 11, color: "text-weaker" }),
+                        ui.col({ grow: 1 }),
+                        ui.text(`更新于 ${relTime(todo.updatedAt)}`, { size: 11, color: "text-weaker", tabular: true }),
+                    ]),
+                    ui.row({ key: "detail-status", align: "center", gap: 6, w: "full", shrink: false }, [
+                        ui.text("状态", { size: 11, color: "text-weaker", shrink: false }),
+                        ...STATUSES.map((next) => ui.button({
+                            text: status === next ? `✓ ${STATUS_LABEL[next]}` : STATUS_LABEL[next],
+                            size: "small",
+                            variant: status === next ? "ghost-muted" : "ghost",
+                            help: next === "done" ? "仅在用户确认完成后使用" : undefined,
+                            onPress: () => { if (status !== next) setStatus(todo.id, next); },
+                        })),
+                    ]),
+                    ui.text(todo.title, { size: 15, weight: "semibold", wrap: true }),
+                ])),
+                view.Memo("detail-scroll", `${todos.Version()}:${todo.id}:${formChanged.Version()}:${attachToggled.Version()}`, () => ui.col({ key: "detail-scroll", w: "full", grow: 1, minH: 0, gap: 10, scrollY: true }, [
                     ...(todo.detail ? [ui.markdown({
                         key: "detail-body", source: todo.detail, size: 12, w: "full",
                         selectable: true, pad: 10, fill: "bg-weak", radius: 6, shrink: false,
@@ -2091,7 +2107,7 @@ module.exports = plugin.defineWindow((ctx) => {
                         ])),
                         ...(attachmentsSupported() ? (attachExpanded.has(todo.id) ? [
                             ui.text("导入文件到本地附件目录（不是回复框）：填完整路径", { size: 10, color: "text-weaker", wrap: true }),
-                            view.Memo(`attach-field-${todo.id}`, attachEditor.Version(), () => ui.field({
+                            view.Memo(`attach-field-${todo.id}`, `${attachEditor.Version()}:${fieldTick.attach.Version()}`, () => ui.field({
                                 key: `attach-entry-${todo.id}`, editor: attachEditor,
                                 placeholder: "/data/report.html",
                                 w: "full", multiline: true, h: 36,
@@ -2136,18 +2152,20 @@ module.exports = plugin.defineWindow((ctx) => {
                         ]),
                         ...timeline.map((entry, index) => historyRow(todo, entry, index)).reverse(),
                     ]),
-                ]),
-                // 回复框常驻在滚动区外：不受详情滚动/长内容影响，也避免焦点被滚动容器打断
+                ])),
+
+                // 回复框：不放 Memo，保持原生输入行为
                 ui.col({ key: "reply-box", w: "full", gap: 4, shrink: false }, [
                     ui.row({ align: "center", gap: 6, w: "full" }, [
                         ui.text("回复管家（直接发送到管家会话）", { size: 11, color: "text-weaker", grow: 1, minW: 0 }),
                         ...(todo.replies?.length ? [ui.text(`${todo.replies.length} 条`, { size: 10, color: "text-weaker", tabular: true, shrink: false })] : []),
                     ]),
-                    // 独立 Memo：看板数据不变时不重建输入框，保持焦点
-                    view.Memo("reply-field", `${todos.Version()}:${replyEditor.Version()}`, () => ui.field({
-                        key: "reply-entry", editor: replyEditor, placeholder: "输入回复…",
-                        w: "full", multiline: true, h: 56,
-                    })),
+                    ui.field({
+                        key: "reply-entry", editor: replyEditor,
+                        placeholder: "输入回复…（Enter 发送）",
+                        w: "full",
+                        onSubmit: () => void sendReply(todo),
+                    }),
                     ui.row({ justify: "end", gap: 6, w: "full", shrink: false }, [
                         ...(todo.replies || []).slice(-1).map((reply, index) => ui.text(
                             `↳ ${reply.text}`,
@@ -2156,7 +2174,7 @@ module.exports = plugin.defineWindow((ctx) => {
                         ui.button({ text: "发送给管家", size: "small", onPress: () => void sendReply(todo) }),
                     ]),
                 ]),
-                ui.row({ key: "detail-actions", justify: "end", gap: 8, w: "full", shrink: false }, [
+                view.Memo("detail-actions", `${todos.Version()}:${todo.id}`, () => ui.row({ key: "detail-actions", justify: "end", gap: 8, w: "full", shrink: false }, [
                     ui.button({
                         text: open ? "标记完成" : "恢复", size: "small",
                         onPress: () => toggleDone(todo.id),
@@ -2166,9 +2184,9 @@ module.exports = plugin.defineWindow((ctx) => {
                         onPress: () => { removeTodo(todo.id); Dialog.Close(); },
                     }),
                     ui.button({ text: "关闭", size: "small", variant: "ghost", onPress: () => Dialog.Close() }),
-                ]),
+                ])),
             ]);
-        }),
+        },
     });
 
     function dayLabel(key) {        const format = (date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
