@@ -5,7 +5,7 @@ const { registerButlerTools } = require("./tools");
 const { SKILL_VERSION, utf8ToBase64, installCommand } = require("./skill");
 const { AGENT_VERSION, AGENT_NAME, installCommand: agentInstallCommand } = require("./agent");
 
-const version = "0.19.1";
+const version = "0.20.0";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -38,8 +38,9 @@ module.exports = plugin.defineWindow((ctx) => {
     const modelPref = Store.Value("butler-model", "");
     // 自动核对：关联 PR 全部合并且无待答表单时自动关闭条目
     const autoReconcileOn = Store.Value("butler-auto-reconcile", true);
-    // 周报：历史列表 + 每周自动生成开关
+    // 报告：日报/周报历史列表 + 每周自动生成开关（日报由早间巡检任务生成）
     const weeklies = Store.Value("butler-weeklies", []);
+    const dailies = Store.Value("butler-dailies", []);
     const weeklyAuto = Store.Value("butler-weekly-auto", false);
     const changed = ctx.CreateSignal();
     const scanChanged = ctx.CreateSignal();
@@ -318,8 +319,8 @@ module.exports = plugin.defineWindow((ctx) => {
     const DIGEST_AUTOMATION = "butler-morning-digest";
     const DIGEST_PROMPT = [
         "【管家早间巡检 · 无人值守，不要提问，不要等待确认】",
-        "任务：整理最近 7 天的 OpenCode 会话，把结果写入 ~/.butler/digest.json（先 mkdir -p ~/.butler）。",
-        "约束：只允许写这个文件。不要改代码、不要 git 操作、不要发消息、不要动其它文件。",
+        "任务：整理最近 7 天的 OpenCode 会话，把结果写入 ~/.butler/digest.json（先 mkdir -p ~/.butler），并顺便生成日报。",
+        "约束：只允许写 ~/.butler/digest.json 和 ~/.butler/dailies.json 两个文件。不要改代码、不要 git 操作、不要发消息、不要动其它文件。",
         "",
         "数据源：",
         "- 会话列表：opencode api get \"/api/session?limit=100\"（含 id、title、location.directory、outcome、time）",
@@ -331,7 +332,9 @@ module.exports = plugin.defineWindow((ctx) => {
         "3. 只挑「需要用户确认或处理」的事项：被中断或失败、有结论待确认、有待合并 PR、长时间无进展的运行中会话。最多 10 条。",
         "4. 写 JSON（UTF-8、无注释）：",
         "{\"generatedAt\":\"<ISO 时间>\",\"items\":[{\"key\":\"<稳定标识，同一件事每天保持一致>\",\"title\":\"<短标题>\",\"priority\":\"P0|P1|P2\",\"detail\":\"<一句话结论 + 用户需要做什么>\",\"sessionId\":\"ses_...\",\"links\":[\"<可选：待处理 PR / 文档 URL>\"]}]}",
-        "5. 完成后回复：一句摘要 + items 数量。",
+        "5. 同时生成日报：整理昨天的会话活动，把日报追加到 ~/.butler/dailies.json（先读旧文件再追加，不存在就当作空数组，不要覆盖）。",
+        "   元素格式：{\"id\":\"<昨天日期 yyyy-mm-dd>\",\"title\":\"<日期> 日报\",\"weekStart\":\"<日期>\",\"weekEnd\":\"<日期>\",\"generatedAt\":\"<ISO>\",\"content\":\"<Markdown：昨日主线 / 完成项 / 遗留项 / 今日建议>\"}",
+        "6. 完成后回复：一句摘要 + items 数量。",
     ].join("\n");
 
     let homeDir = null;
@@ -492,15 +495,34 @@ module.exports = plugin.defineWindow((ctx) => {
         };
     }
 
-    async function ingestWeeklies(force) {
+    function mergeReports(store, incoming) {
+        const current = Array.isArray(store.Get()) ? store.Get() : [];
+        const byId = new Map(current.map((item) => [item.id, item]));
+        let added = 0;
+        for (const item of incoming) {
+            const existing = byId.get(item.id);
+            if (!existing || existing.generatedAt < item.generatedAt) {
+                byId.set(item.id, item);
+                added++;
+            }
+        }
+        const next = [...byId.values()].sort((a, b) => b.generatedAt - a.generatedAt).slice(0, 60);
+        if (added) store.Set(next);
+        return { added, total: next.length };
+    }
+
+    const weeklyIngest = { at: 0 };
+    const dailyIngest = { at: 0 };
+
+    async function ingestReportFile(store, fileName, throttle, force) {
         const result = { read: false, parsed: false, added: 0, total: 0, error: null };
-        if (!force && Date.now() - weeklyCheckedAt < 60 * 1000) return result;
-        weeklyCheckedAt = Date.now();
+        if (!force && Date.now() - throttle.at < 60 * 1000) return result;
+        throttle.at = Date.now();
         const home = await resolveHome();
         if (!home) { result.error = "home-unresolved"; return result; }
         let text;
         try {
-            text = await requestText("/api/fs/read/.butler/weeklies.json", 10, home);
+            text = await requestText(`/api/fs/read/.butler/${fileName}`, 10, home);
             result.read = true;
         } catch (error) {
             result.error = `read: ${error.message}`;
@@ -515,22 +537,14 @@ module.exports = plugin.defineWindow((ctx) => {
             return result;
         }
         const incoming = (Array.isArray(parsed) ? parsed : []).map(normalizeWeekly).filter(Boolean);
-        const current = Array.isArray(weeklies.Get()) ? weeklies.Get() : [];
-        const byId = new Map(current.map((item) => [item.id, item]));
-        let added = 0;
-        for (const item of incoming) {
-            const existing = byId.get(item.id);
-            if (!existing || existing.generatedAt < item.generatedAt) {
-                byId.set(item.id, item);
-                added++;
-            }
-        }
-        const next = [...byId.values()].sort((a, b) => b.generatedAt - a.generatedAt).slice(0, 60);
-        result.total = next.length;
-        result.added = added;
-        if (added) weeklies.Set(next);
+        const merged = mergeReports(store, incoming);
+        result.added = merged.added;
+        result.total = merged.total;
         return result;
     }
+
+    const ingestWeeklies = (force) => ingestReportFile(weeklies, "weeklies.json", weeklyIngest, force);
+    const ingestDailies = (force) => ingestReportFile(dailies, "dailies.json", dailyIngest, force);
 
     async function ensureWeeklyAutomation(session) {
         const target = session || Sessions.Routed();
@@ -1561,19 +1575,25 @@ module.exports = plugin.defineWindow((ctx) => {
         ]);
     }
 
-    function weeklyCard(grow) {
-        const list = (Array.isArray(weeklies.Get()) ? weeklies.Get() : []).slice(0, 2);
-        return card("card-weeklies", "周报", [
-            ...(list.length ? list.map((weekly) => ui.row({
-                key: `weekly-${weekly.id}`, align: "center", gap: 6, w: "full", h: 20,
-                cursor: "pointer", onPress: () => Dialog.Open("weekly-detail", { id: weekly.id }),
+    function reportEntries() {
+        const dailyList = (Array.isArray(dailies.Get()) ? dailies.Get() : []).map((item) => ({ ...item, kind: "daily" }));
+        const weeklyList = (Array.isArray(weeklies.Get()) ? weeklies.Get() : []).map((item) => ({ ...item, kind: "weekly" }));
+        return [...dailyList, ...weeklyList].sort((a, b) => b.generatedAt - a.generatedAt);
+    }
+
+    function reportsCard(grow) {
+        const list = reportEntries().slice(0, 2);
+        return card("card-weeklies", "报告", [
+            ...(list.length ? list.map((report) => ui.row({
+                key: `report-${report.kind}-${report.id}`, align: "center", gap: 6, w: "full", h: 20,
+                cursor: "pointer", onPress: () => Dialog.Open("report-detail", { kind: report.kind, id: report.id }),
             }, [
-                ui.col({ w: 3, h: 10, fill: "accent", radius: 2, shrink: false }),
-                ui.text(weekly.title, { size: 11, grow: 1, minW: 0, truncate: true }),
-                ui.text(relTime(weekly.generatedAt), { size: 9, color: "text-weaker", tabular: true, shrink: false }),
-            ])) : [ui.text("暂无周报", { size: 10, color: "text-weaker" })]),
+                ui.text(report.kind === "daily" ? "日" : "周", { size: 9, color: "accent", weight: "semibold", shrink: false }),
+                ui.text(report.title, { size: 11, grow: 1, minW: 0, truncate: true }),
+                ui.text(relTime(report.generatedAt), { size: 9, color: "text-weaker", tabular: true, shrink: false }),
+            ])) : [ui.text("暂无日报或周报", { size: 10, color: "text-weaker" })]),
             ui.row({ align: "center", gap: 6, w: "full", shrink: false }, [
-                ui.button({ text: "查看全部", size: "small", variant: "ghost", onPress: () => Dialog.Open("weeklies") }),
+                ui.button({ text: "查看全部", size: "small", variant: "ghost", onPress: () => Dialog.Open("reports") }),
                 ui.col({ grow: 1 }),
                 ui.button({ text: "立即生成", size: "small", variant: "ghost", help: "让管家现在生成一期周报", onPress: () => void requestWeeklyReport() }),
             ]),
@@ -1812,7 +1832,7 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     function render(view, props) {
-        return view.Memo("butler", `${todos.Version()}:${scanChanged.Version()}:${pinned.Version()}:${groupMode.Version()}:${clearedToggled.Version()}:${doneToggled.Version()}:${digestAt.Version()}:${butlerSession.Version()}:${exempt.Version()}:${modelPref.Version()}:${weeklies.Version()}`, () => {
+        return view.Memo("butler", `${todos.Version()}:${scanChanged.Version()}:${pinned.Version()}:${groupMode.Version()}:${clearedToggled.Version()}:${doneToggled.Version()}:${digestAt.Version()}:${butlerSession.Version()}:${exempt.Version()}:${modelPref.Version()}:${weeklies.Version()}:${dailies.Version()}`, () => {
             const width = props.width || 460;
             const wide = width >= 700;
             const items = state().items;
@@ -1943,7 +1963,7 @@ module.exports = plugin.defineWindow((ctx) => {
             const doneNode = doneCard(done, doneItems.length);
             const right = ui.col({ key: "butler-right", w: wide ? 320 : "full", shrink: false, gap: 8 }, [
                 scanCard(scan),
-                weeklyCard(false),
+                reportsCard(false),
                 ...(doneNode ? [doneNode] : []),
             ]);
 
@@ -2137,48 +2157,62 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     ctx.AddDialog({
-        id: "weeklies",
-        title: "历史周报",
+        id: "reports",
+        title: "报告",
         size: "x-large",
-        render: (view) => view.Memo("weeklies", String(weeklies.Version()), () => {
-            const list = Array.isArray(weeklies.Get()) ? weeklies.Get() : [];
-            return ui.col({ key: "weeklies-root", w: "full", h: "full", gap: 8, pad: 16 }, [
+        render: (view) => view.Memo("reports", `${weeklies.Version()}:${dailies.Version()}`, () => {
+            const dailyList = Array.isArray(dailies.Get()) ? dailies.Get() : [];
+            const weeklyList = Array.isArray(weeklies.Get()) ? weeklies.Get() : [];
+            const section = (label, kind, list) => (list.length ? [
+                ui.row({ key: `reports-sec-${kind}`, align: "center", gap: 6, w: "full", h: 20, shrink: false }, [
+                    bar("accent", 10),
+                    ui.text(label, { size: 11, weight: "medium" }),
+                    ui.text(String(list.length), { size: 10, color: "text-weaker", tabular: true }),
+                ]),
+                ...list.map((report) => ui.row({
+                    key: `report-row-${kind}-${report.id}`, align: "center", gap: 8, w: "full", h: 26,
+                    pad: 4, radius: 6, fill: "bg-weak", cursor: "pointer",
+                    onPress: () => Dialog.Open("report-detail", { kind, id: report.id }),
+                }, [
+                    ui.text(report.title, { size: 12, grow: 1, minW: 0, truncate: true }),
+                    ...(report.weekStart ? [ui.text(report.weekEnd && report.weekEnd !== report.weekStart ? `${report.weekStart} ~ ${report.weekEnd}` : report.weekStart, { size: 10, color: "text-weaker", tabular: true, shrink: false })] : []),
+                    ui.text(dateStamp(report.generatedAt), { size: 10, color: "text-weaker", tabular: true, shrink: false }),
+                ])),
+            ] : []);
+            return ui.col({ key: "reports-root", w: "full", h: "full", gap: 8, pad: 16 }, [
                 ui.row({ align: "center", gap: 8, w: "full", shrink: false }, [
-                    ui.text(`共 ${list.length} 期 · 每周一 9:00 自动生成（可在设置里关闭）`, { size: 12, color: "text-weak", grow: 1, minW: 0 }),
-                    ui.button({ text: "立即生成", size: "small", variant: "ghost", onPress: () => void requestWeeklyReport() }),
+                    ui.text(`日报 ${dailyList.length} 期 · 周报 ${weeklyList.length} 期`, { size: 12, color: "text-weak", grow: 1, minW: 0 }),
+                    ui.button({ text: "立即生成周报", size: "small", variant: "ghost", onPress: () => void requestWeeklyReport() }),
                     ui.button({ text: "关闭", size: "small", variant: "ghost", onPress: () => Dialog.Close() }),
                 ]),
-                ...(list.length ? [] : [ui.text("暂无周报：点「立即生成」或开启每周自动生成。", { size: 11, color: "text-weaker" })]),
-                ui.col({ grow: 1, minH: 0, w: "full", gap: 4, scrollY: true }, list.map((weekly) => ui.row({
-                    key: `weekly-row-${weekly.id}`, align: "center", gap: 8, w: "full", h: 26,
-                    pad: 4, radius: 6, fill: "bg-weak", cursor: "pointer",
-                    onPress: () => Dialog.Open("weekly-detail", { id: weekly.id }),
-                }, [
-                    ui.col({ w: 3, h: 12, fill: "accent", radius: 2, shrink: false }),
-                    ui.text(weekly.title, { size: 12, grow: 1, minW: 0, truncate: true }),
-                    ...(weekly.weekStart ? [ui.text(`${weekly.weekStart} ~ ${weekly.weekEnd}`, { size: 10, color: "text-weaker", tabular: true, shrink: false })] : []),
-                    ui.text(dateStamp(weekly.generatedAt), { size: 10, color: "text-weaker", tabular: true, shrink: false }),
-                ]))),
+                ...(!dailyList.length && !weeklyList.length ? [ui.text("暂无报告：日报随早间巡检生成，周报可在设置里开启每周自动生成。", { size: 11, color: "text-weaker" })] : []),
+                ui.col({ grow: 1, minH: 0, w: "full", gap: 4, scrollY: true }, [
+                    ...section("日报", "daily", dailyList),
+                    ...section("周报", "weekly", weeklyList),
+                ]),
             ]);
         }),
     });
 
     ctx.AddDialog({
-        id: "weekly-detail",
-        title: "周报详情",
+        id: "report-detail",
+        title: "报告详情",
         size: "x-large",
-        render: (view, props) => view.Memo("weekly-detail", `${weeklies.Version()}:${props?.data?.id ?? ""}`, () => {
-            const weekly = (Array.isArray(weeklies.Get()) ? weeklies.Get() : []).find((item) => item.id === props?.data?.id);
-            if (!weekly) return ui.col({ pad: 16 }, [ui.text("这期周报不存在", { color: "text-weak" })]);
-            return ui.col({ key: "weekly-detail-root", w: "full", h: "full", gap: 8, pad: 16 }, [
+        render: (view, props) => view.Memo("report-detail", `${weeklies.Version()}:${dailies.Version()}:${props?.data?.kind ?? ""}:${props?.data?.id ?? ""}`, () => {
+            const pool = props?.data?.kind === "daily"
+                ? (Array.isArray(dailies.Get()) ? dailies.Get() : [])
+                : (Array.isArray(weeklies.Get()) ? weeklies.Get() : []);
+            const report = pool.find((item) => item.id === props?.data?.id);
+            if (!report) return ui.col({ pad: 16 }, [ui.text("这期报告不存在", { color: "text-weak" })]);
+            return ui.col({ key: "report-detail-root", w: "full", h: "full", gap: 8, pad: 16 }, [
                 ui.row({ align: "center", gap: 8, w: "full", shrink: false }, [
-                    ui.text(weekly.title, { size: 14, weight: "semibold", grow: 1, minW: 0, truncate: true }),
-                    ...(weekly.weekStart ? [ui.text(`${weekly.weekStart} ~ ${weekly.weekEnd}`, { size: 11, color: "text-weaker", tabular: true, shrink: false })] : []),
-                    ui.text(dateStamp(weekly.generatedAt), { size: 11, color: "text-weaker", tabular: true, shrink: false }),
+                    ui.text(report.title, { size: 14, weight: "semibold", grow: 1, minW: 0, truncate: true }),
+                    ...(report.weekStart ? [ui.text(report.weekEnd && report.weekEnd !== report.weekStart ? `${report.weekStart} ~ ${report.weekEnd}` : report.weekStart, { size: 11, color: "text-weaker", tabular: true, shrink: false })] : []),
+                    ui.text(dateStamp(report.generatedAt), { size: 11, color: "text-weaker", tabular: true, shrink: false }),
                     ui.button({ text: "关闭", size: "small", variant: "ghost", onPress: () => Dialog.Close() }),
                 ]),
                 ui.col({ grow: 1, minH: 0, w: "full", scrollY: true }, [
-                    ui.markdown({ source: weekly.content, size: 12, w: "full", selectable: true }),
+                    ui.markdown({ source: report.content, size: 12, w: "full", selectable: true }),
                 ]),
             ]);
         }),
@@ -2432,6 +2466,7 @@ module.exports = plugin.defineWindow((ctx) => {
             void syncAgent(session);
             void ingestDigest();
             void ingestWeeklies();
+            void ingestDailies();
             void ensureDigestAutomation(session);
             void ensureWeeklyAutomation(session);
             // 切会话后扫描数据可能已过期（尤其跨 server），TTL 外补一次
@@ -2460,6 +2495,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     else scanChanged.Fire();
                     void ingestDigest();
                     void ingestWeeklies();
+                    void ingestDailies();
                     void cleanupAttachments();
                     void autoReconcile();
                 }
@@ -2478,6 +2514,7 @@ module.exports = plugin.defineWindow((ctx) => {
     void scan();
     void ingestDigest(true);
     void ingestWeeklies(true);
+    void ingestDailies(true);
     void ensureDigestAutomation();
     void ensureWeeklyAutomation();
     void cleanupAttachments(true);
