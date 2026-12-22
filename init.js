@@ -5,7 +5,7 @@ const { registerButlerTools } = require("./tools");
 const { SKILL_VERSION, utf8ToBase64, installCommand } = require("./skill");
 const { AGENT_VERSION, AGENT_NAME, installCommand: agentInstallCommand } = require("./agent");
 
-const version = "0.18.2";
+const version = "0.19.0";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -38,6 +38,9 @@ module.exports = plugin.defineWindow((ctx) => {
     const modelPref = Store.Value("butler-model", "");
     // 自动核对：关联 PR 全部合并且无待答表单时自动关闭条目
     const autoReconcileOn = Store.Value("butler-auto-reconcile", true);
+    // 周报：历史列表 + 每周自动生成开关
+    const weeklies = Store.Value("butler-weeklies", []);
+    const weeklyAuto = Store.Value("butler-weekly-auto", false);
     const changed = ctx.CreateSignal();
     const scanChanged = ctx.CreateSignal();
     const entry = ctx.CreateEditor();
@@ -447,6 +450,115 @@ module.exports = plugin.defineWindow((ctx) => {
         } catch (error) {
             digestRegisteredFor = null; // 下个路由变化再试
         }
+    }
+
+    // ---- 周报：automation 在服务器端追加 ~/.butler/weeklies.json，插件读取后展示 ----
+    const WEEKLY_AUTOMATION = "butler-weekly-report";
+    const WEEKLY_PROMPT = [
+        "【管家周报 · 无人值守，不要提问】",
+        "任务：整理上周（周一 ~ 周日）的 OpenCode 会话与看板完成项，追加一期周报到 ~/.butler/weeklies.json。",
+        "约束：只允许写这个文件。不要改代码、不要 git 操作、不要发消息、不要动其它文件。",
+        "",
+        "步骤：",
+        "1. 用 opencode api get \"/api/session?limit=100\" 与会话数据库（~/.local/share/opencode/opencode.db）整理上周有活动的会话。",
+        "2. 读 ~/.butler/weeklies.json（不存在就当作空数组），不要覆盖已有内容。",
+        "3. 生成 Markdown 周报 content：本周主线 / 完成项 / 遗留项 / 下周计划，每条一句话，带 PR 或文档链接。",
+        "4. 追加元素并写回（UTF-8、无注释）：",
+        "{\"id\":\"<weekStart 如 2026-12-14>\",\"weekStart\":\"2026-12-14\",\"weekEnd\":\"2026-12-20\",\"title\":\"第 51 周周报\",\"generatedAt\":\"<ISO>\",\"content\":\"<Markdown>\"}",
+        "5. 完成后回复：一句摘要。",
+    ].join("\n");
+
+    let weeklyCheckedAt = 0;
+    let weeklyRegisteredFor = null;
+
+    function normalizeWeekly(item, index) {
+        if (!item || typeof item !== "object") return null;
+        const content = String(item.content || "").trim();
+        if (!content) return null;
+        const generatedAt = Number(item.generatedAt) || Date.parse(item.generatedAt) || Date.now();
+        return {
+            id: item.id ? String(item.id) : `week-${item.weekStart || index}-${generatedAt}`,
+            title: String(item.title || `周报 ${item.weekStart || ""}`).trim(),
+            weekStart: item.weekStart ? String(item.weekStart) : "",
+            weekEnd: item.weekEnd ? String(item.weekEnd) : "",
+            content,
+            generatedAt,
+            source: item.source === "manual" ? "manual" : "auto",
+        };
+    }
+
+    async function ingestWeeklies(force) {
+        const result = { read: false, parsed: false, added: 0, total: 0, error: null };
+        if (!force && Date.now() - weeklyCheckedAt < 60 * 1000) return result;
+        weeklyCheckedAt = Date.now();
+        const home = await resolveHome();
+        if (!home) { result.error = "home-unresolved"; return result; }
+        let text;
+        try {
+            text = await requestText("/api/fs/read/.butler/weeklies.json", 10, home);
+            result.read = true;
+        } catch (error) {
+            result.error = `read: ${error.message}`;
+            return result;
+        }
+        let parsed;
+        try {
+            parsed = JSON.parse(text);
+            result.parsed = true;
+        } catch (error) {
+            result.error = `parse: ${error.message}`;
+            return result;
+        }
+        const incoming = (Array.isArray(parsed) ? parsed : []).map(normalizeWeekly).filter(Boolean);
+        const current = Array.isArray(weeklies.Get()) ? weeklies.Get() : [];
+        const byId = new Map(current.map((item) => [item.id, item]));
+        let added = 0;
+        for (const item of incoming) {
+            const existing = byId.get(item.id);
+            if (!existing || existing.generatedAt < item.generatedAt) {
+                byId.set(item.id, item);
+                added++;
+            }
+        }
+        const next = [...byId.values()].sort((a, b) => b.generatedAt - a.generatedAt).slice(0, 60);
+        result.total = next.length;
+        result.added = added;
+        if (added) weeklies.Set(next);
+        return result;
+    }
+
+    async function ensureWeeklyAutomation(session) {
+        const target = session || Sessions.Routed();
+        if (!target?.id) return;
+        const server = target.serverId || serverKey();
+        const stamp = `${server}:${target.id}:${weeklyAuto.Get()}`;
+        if (weeklyRegisteredFor === stamp) return;
+        weeklyRegisteredFor = stamp;
+        try {
+            const existing = await request("GET", "/api/experimental/automation", undefined, 10, server);
+            const mine = (Array.isArray(existing) ? existing : []).filter((item) => item.name === WEEKLY_AUTOMATION);
+            if (!weeklyAuto.Get()) {
+                for (const item of mine) {
+                    await request("DELETE", `/api/experimental/automation/${Server.EncodeUri(item.id)}`, undefined, 10, server);
+                }
+                return;
+            }
+            if (mine.length) return;
+            await request("POST", "/api/experimental/automation", {
+                sessionID: target.id,
+                name: WEEKLY_AUTOMATION,
+                trigger: { type: "cron", cron: "0 9 * * 1", tz: "Asia/Shanghai" },
+                action: { type: "prompt", prompt: WEEKLY_PROMPT, to: { session: target.id } },
+            }, 10, server);
+            Toast?.Info?.("周报 automation 已注册", "每周一 9:00 生成");
+        } catch (error) {
+            weeklyRegisteredFor = null; // 下次再试
+        }
+    }
+
+    async function requestWeeklyReport() {
+        if (!await sendToButler(`${WEEKLY_PROMPT}\n\n（用户在看板上点了「立即生成」：现在执行一次，结果写入 ~/.butler/weeklies.json）`)) return;
+        Toast?.Info?.("已请求生成周报", "完成后会出现在周报列表里");
     }
 
     // 执行结束回报：worker 会话结束时把结果汇报给管家会话，由管家统一决定登记/通知
@@ -1441,6 +1553,25 @@ module.exports = plugin.defineWindow((ctx) => {
         ]);
     }
 
+    function weeklyCard(grow) {
+        const list = (Array.isArray(weeklies.Get()) ? weeklies.Get() : []).slice(0, 2);
+        return card("card-weeklies", "周报", [
+            ...(list.length ? list.map((weekly) => ui.row({
+                key: `weekly-${weekly.id}`, align: "center", gap: 6, w: "full", h: 20,
+                cursor: "pointer", onPress: () => Dialog.Open("weekly-detail", { id: weekly.id }),
+            }, [
+                ui.col({ w: 3, h: 10, fill: "accent", radius: 2, shrink: false }),
+                ui.text(weekly.title, { size: 11, grow: 1, minW: 0, truncate: true }),
+                ui.text(relTime(weekly.generatedAt), { size: 9, color: "text-weaker", tabular: true, shrink: false }),
+            ])) : [ui.text("暂无周报", { size: 10, color: "text-weaker" })]),
+            ui.row({ align: "center", gap: 6, w: "full", shrink: false }, [
+                ui.button({ text: "查看全部", size: "small", variant: "ghost", onPress: () => Dialog.Open("weeklies") }),
+                ui.col({ grow: 1 }),
+                ui.button({ text: "立即生成", size: "small", variant: "ghost", help: "让管家现在生成一期周报", onPress: () => void requestWeeklyReport() }),
+            ]),
+        ], "accent", grow);
+    }
+
     const replyEditor = ctx.CreateEditor();
     const formTextEditor = ctx.CreateEditor();
     const formOtherEditor = ctx.CreateEditor();
@@ -1673,7 +1804,7 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     function render(view, props) {
-        return view.Memo("butler", `${todos.Version()}:${scanChanged.Version()}:${pinned.Version()}:${groupMode.Version()}:${clearedToggled.Version()}:${doneToggled.Version()}:${digestAt.Version()}:${butlerSession.Version()}:${exempt.Version()}:${modelPref.Version()}`, () => {
+        return view.Memo("butler", `${todos.Version()}:${scanChanged.Version()}:${pinned.Version()}:${groupMode.Version()}:${clearedToggled.Version()}:${doneToggled.Version()}:${digestAt.Version()}:${butlerSession.Version()}:${exempt.Version()}:${modelPref.Version()}:${weeklies.Version()}`, () => {
             const width = props.width || 460;
             const wide = width >= 700;
             const items = state().items;
@@ -1804,6 +1935,7 @@ module.exports = plugin.defineWindow((ctx) => {
             const doneNode = doneCard(done, doneItems.length);
             const right = ui.col({ key: "butler-right", w: wide ? 320 : "full", shrink: false, gap: 8 }, [
                 scanCard(scan),
+                weeklyCard(false),
                 ...(doneNode ? [doneNode] : []),
             ]);
 
@@ -1997,6 +2129,54 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     ctx.AddDialog({
+        id: "weeklies",
+        title: "历史周报",
+        size: "x-large",
+        render: (view) => view.Memo("weeklies", String(weeklies.Version()), () => {
+            const list = Array.isArray(weeklies.Get()) ? weeklies.Get() : [];
+            return ui.col({ key: "weeklies-root", w: "full", h: "full", gap: 8, pad: 16 }, [
+                ui.row({ align: "center", gap: 8, w: "full", shrink: false }, [
+                    ui.text(`共 ${list.length} 期 · 每周一 9:00 自动生成（可在设置里关闭）`, { size: 12, color: "text-weak", grow: 1, minW: 0 }),
+                    ui.button({ text: "立即生成", size: "small", variant: "ghost", onPress: () => void requestWeeklyReport() }),
+                    ui.button({ text: "关闭", size: "small", variant: "ghost", onPress: () => Dialog.Close() }),
+                ]),
+                ...(list.length ? [] : [ui.text("暂无周报：点「立即生成」或开启每周自动生成。", { size: 11, color: "text-weaker" })]),
+                ui.col({ grow: 1, minH: 0, w: "full", gap: 4, scrollY: true }, list.map((weekly) => ui.row({
+                    key: `weekly-row-${weekly.id}`, align: "center", gap: 8, w: "full", h: 26,
+                    pad: 4, radius: 6, fill: "bg-weak", cursor: "pointer",
+                    onPress: () => Dialog.Open("weekly-detail", { id: weekly.id }),
+                }, [
+                    ui.col({ w: 3, h: 12, fill: "accent", radius: 2, shrink: false }),
+                    ui.text(weekly.title, { size: 12, grow: 1, minW: 0, truncate: true }),
+                    ...(weekly.weekStart ? [ui.text(`${weekly.weekStart} ~ ${weekly.weekEnd}`, { size: 10, color: "text-weaker", tabular: true, shrink: false })] : []),
+                    ui.text(dateStamp(weekly.generatedAt), { size: 10, color: "text-weaker", tabular: true, shrink: false }),
+                ]))),
+            ]);
+        }),
+    });
+
+    ctx.AddDialog({
+        id: "weekly-detail",
+        title: "周报详情",
+        size: "x-large",
+        render: (view, props) => view.Memo("weekly-detail", `${weeklies.Version()}:${props?.data?.id ?? ""}`, () => {
+            const weekly = (Array.isArray(weeklies.Get()) ? weeklies.Get() : []).find((item) => item.id === props?.data?.id);
+            if (!weekly) return ui.col({ pad: 16 }, [ui.text("这期周报不存在", { color: "text-weak" })]);
+            return ui.col({ key: "weekly-detail-root", w: "full", h: "full", gap: 8, pad: 16 }, [
+                ui.row({ align: "center", gap: 8, w: "full", shrink: false }, [
+                    ui.text(weekly.title, { size: 14, weight: "semibold", grow: 1, minW: 0, truncate: true }),
+                    ...(weekly.weekStart ? [ui.text(`${weekly.weekStart} ~ ${weekly.weekEnd}`, { size: 11, color: "text-weaker", tabular: true, shrink: false })] : []),
+                    ui.text(dateStamp(weekly.generatedAt), { size: 11, color: "text-weaker", tabular: true, shrink: false }),
+                    ui.button({ text: "关闭", size: "small", variant: "ghost", onPress: () => Dialog.Close() }),
+                ]),
+                ui.col({ grow: 1, minH: 0, w: "full", scrollY: true }, [
+                    ui.markdown({ source: weekly.content, size: 12, w: "full", selectable: true }),
+                ]),
+            ]);
+        }),
+    });
+
+    ctx.AddDialog({
         id: "done-history",
         title: "完成历史",
         size: "x-large",
@@ -2037,7 +2217,7 @@ module.exports = plugin.defineWindow((ctx) => {
         id: "settings",
         title: "管家设置",
         size: "normal",
-        render: (view) => view.Memo("butler-settings", `${modelPref.Version()}:${todos.Version()}:${exemptServers.Version()}:${autoReconcileOn.Version()}`, () => {
+        render: (view) => view.Memo("butler-settings", `${modelPref.Version()}:${todos.Version()}:${exemptServers.Version()}:${autoReconcileOn.Version()}:${weeklyAuto.Version()}`, () => {
             let models = [];
             try {
                 models = Models?.List?.() || [];
@@ -2096,6 +2276,24 @@ module.exports = plugin.defineWindow((ctx) => {
                                 autoReconcileOn.Set(on);
                                 // 核对会发网络请求：延迟执行，避免点开关时卡住
                                 if (on) task.defer(() => void autoReconcile(true));
+                            },
+                        }),
+                    ]),
+                ]),
+                ui.col({ key: "settings-weekly", w: "full", gap: 4, shrink: false }, [
+                    ui.row({ align: "center", gap: 8, w: "full" }, [
+                        ui.col({ grow: 1, minW: 0, gap: 1 }, [
+                            ui.text("每周自动生成周报", { size: 12, weight: "medium" }),
+                            ui.text(
+                                "开启后每周一 9:00 由管家会话整理上周会话并写入周报（关闭会删除该定时任务）",
+                                { size: 10, color: "text-weaker", wrap: true },
+                            ),
+                        ]),
+                        ui.switch({
+                            key: "weekly-auto", checked: weeklyAuto.Get(),
+                            onChange: (event) => {
+                                weeklyAuto.Set(Boolean(event?.checked));
+                                task.defer(() => void ensureWeeklyAutomation());
                             },
                         }),
                     ]),
@@ -2225,7 +2423,9 @@ module.exports = plugin.defineWindow((ctx) => {
             void syncSkill(session);
             void syncAgent(session);
             void ingestDigest();
+            void ingestWeeklies();
             void ensureDigestAutomation(session);
+            void ensureWeeklyAutomation(session);
             // 切会话后扫描数据可能已过期（尤其跨 server），TTL 外补一次
             if (!lastScan || Date.now() - lastScan.at > SCAN_TTL_MS) void scan();
             if (!pinned.Get() || !session?.id) return;
@@ -2251,6 +2451,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     if (!lastScan || Date.now() - lastScan.at > SCAN_TTL_MS) void scan();
                     else scanChanged.Fire();
                     void ingestDigest();
+                    void ingestWeeklies();
                     void cleanupAttachments();
                     void autoReconcile();
                 }
@@ -2268,7 +2469,9 @@ module.exports = plugin.defineWindow((ctx) => {
     void syncAgent();
     void scan();
     void ingestDigest(true);
+    void ingestWeeklies(true);
     void ensureDigestAutomation();
+    void ensureWeeklyAutomation();
     void cleanupAttachments(true);
     void autoReconcile();
 });
