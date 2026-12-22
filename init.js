@@ -5,7 +5,7 @@ const { registerButlerTools } = require("./tools");
 const { SKILL_VERSION, utf8ToBase64, installCommand } = require("./skill");
 const { AGENT_VERSION, AGENT_NAME, installCommand: agentInstallCommand } = require("./agent");
 
-const version = "0.20.2";
+const version = "0.20.3";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -45,7 +45,6 @@ module.exports = plugin.defineWindow((ctx) => {
     const changed = ctx.CreateSignal();
     const scanChanged = ctx.CreateSignal();
     const entry = ctx.CreateEditor();
-    entry.Changed.Connect(() => changed.Fire());
 
     let lastScan = null;
     let scanning = false;
@@ -2136,19 +2135,24 @@ module.exports = plugin.defineWindow((ctx) => {
                         ]),
                         ...timeline.map((entry, index) => historyRow(todo, entry, index)).reverse(),
                     ]),
-                    ui.col({ key: "reply-box", w: "full", gap: 4, shrink: false }, [
-                        ui.text("回复管家（直接发送到管家会话）", { size: 11, color: "text-weaker" }),
-                        ui.field({
-                            key: "reply-entry", editor: replyEditor, placeholder: "输入回复…",
-                            w: "full", multiline: true, h: 64,
-                        }),
-                        ui.row({ justify: "end", w: "full", shrink: false }, [
-                            ui.button({ text: "发送给管家", size: "small", onPress: () => void sendReply(todo) }),
-                        ]),
-                        ...(todo.replies || []).slice(-3).map((reply, index) => ui.text(
+                ]),
+                // 回复框常驻在滚动区外：不受详情滚动/长内容影响，也避免焦点被滚动容器打断
+                ui.col({ key: "reply-box", w: "full", gap: 4, shrink: false }, [
+                    ui.row({ align: "center", gap: 6, w: "full" }, [
+                        ui.text("回复管家（直接发送到管家会话）", { size: 11, color: "text-weaker", grow: 1, minW: 0 }),
+                        ...(todo.replies?.length ? [ui.text(`${todo.replies.length} 条`, { size: 10, color: "text-weaker", tabular: true, shrink: false })] : []),
+                    ]),
+                    // 独立 Memo：看板数据不变时不重建输入框，保持焦点
+                    view.Memo("reply-field", String(todos.Version()), () => ui.field({
+                        key: "reply-entry", editor: replyEditor, placeholder: "输入回复…",
+                        w: "full", multiline: true, h: 56,
+                    })),
+                    ui.row({ justify: "end", gap: 6, w: "full", shrink: false }, [
+                        ...(todo.replies || []).slice(-1).map((reply, index) => ui.text(
                             `↳ ${reply.text}`,
-                            { key: `reply-${todo.id}-${index}`, size: 11, color: "text-weaker", wrap: true },
+                            { key: `reply-${todo.id}-${index}`, size: 10, color: "text-weaker", wrap: true, grow: 1, minW: 0 },
                         )),
+                        ui.button({ text: "发送给管家", size: "small", onPress: () => void sendReply(todo) }),
                     ]),
                 ]),
                 ui.row({ key: "detail-actions", justify: "end", gap: 8, w: "full", shrink: false }, [
