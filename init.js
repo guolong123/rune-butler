@@ -5,7 +5,7 @@ const { registerButlerTools } = require("./tools");
 const { SKILL_VERSION, utf8ToBase64, installCommand } = require("./skill");
 const { AGENT_VERSION, AGENT_NAME, installCommand: agentInstallCommand } = require("./agent");
 
-const version = "0.20.0";
+const version = "0.20.1";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -576,6 +576,25 @@ module.exports = plugin.defineWindow((ctx) => {
         } catch (error) {
             weeklyRegisteredFor = null; // 下次再试
         }
+    }
+
+    const DAILY_PROMPT = [
+        "【管家日报 · 无人值守，不要提问】",
+        "任务：整理昨天的 OpenCode 会话，把日报追加到 ~/.butler/dailies.json。",
+        "约束：只允许写这个文件。不要改代码、不要 git 操作、不要发消息、不要动其它文件。",
+        "",
+        "步骤：",
+        "1. 用 opencode api get \"/api/session?limit=100\" 与会话数据库（~/.local/share/opencode/opencode.db）整理昨天的会话活动。",
+        "2. 读 ~/.butler/dailies.json（不存在就当作空数组），不要覆盖已有内容。",
+        "3. 生成 Markdown content：昨日主线 / 完成项 / 遗留项 / 今日建议，每条一句话，带 PR 或文档链接。",
+        "4. 追加元素并写回（UTF-8、无注释）：",
+        "{\"id\":\"<昨天日期 yyyy-mm-dd>\",\"title\":\"<日期> 日报\",\"weekStart\":\"<日期>\",\"weekEnd\":\"<日期>\",\"generatedAt\":\"<ISO>\",\"content\":\"<Markdown>\"}",
+        "5. 完成后回复：一句摘要。",
+    ].join("\n");
+
+    async function requestDailyReport() {
+        if (!await sendToButler(`${DAILY_PROMPT}\n\n（用户在看板上点了「立即生成日报」：现在执行一次，结果写入 ~/.butler/dailies.json）`)) return;
+        Toast?.Info?.("已请求生成日报", "完成后会出现在报告列表里");
     }
 
     async function requestWeeklyReport() {
@@ -1595,7 +1614,8 @@ module.exports = plugin.defineWindow((ctx) => {
             ui.row({ align: "center", gap: 6, w: "full", shrink: false }, [
                 ui.button({ text: "查看全部", size: "small", variant: "ghost", onPress: () => Dialog.Open("reports") }),
                 ui.col({ grow: 1 }),
-                ui.button({ text: "立即生成", size: "small", variant: "ghost", help: "让管家现在生成一期周报", onPress: () => void requestWeeklyReport() }),
+                ui.button({ text: "+ 日报", size: "small", variant: "ghost", help: "让管家现在生成昨天的日报", onPress: () => void requestDailyReport() }),
+                ui.button({ text: "+ 周报", size: "small", variant: "ghost", help: "让管家现在生成一期周报", onPress: () => void requestWeeklyReport() }),
             ]),
         ], "accent", grow);
     }
@@ -2182,6 +2202,7 @@ module.exports = plugin.defineWindow((ctx) => {
             return ui.col({ key: "reports-root", w: "full", h: "full", gap: 8, pad: 16 }, [
                 ui.row({ align: "center", gap: 8, w: "full", shrink: false }, [
                     ui.text(`日报 ${dailyList.length} 期 · 周报 ${weeklyList.length} 期`, { size: 12, color: "text-weak", grow: 1, minW: 0 }),
+                    ui.button({ text: "立即生成日报", size: "small", variant: "ghost", onPress: () => void requestDailyReport() }),
                     ui.button({ text: "立即生成周报", size: "small", variant: "ghost", onPress: () => void requestWeeklyReport() }),
                     ui.button({ text: "关闭", size: "small", variant: "ghost", onPress: () => Dialog.Close() }),
                 ]),
