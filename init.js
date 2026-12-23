@@ -5,7 +5,7 @@ const { registerButlerTools } = require("./tools");
 const { SKILL_VERSION, utf8ToBase64, installCommand } = require("./skill");
 const { AGENT_VERSION, AGENT_NAME, installCommand: agentInstallCommand } = require("./agent");
 
-const version = "0.20.6";
+const version = "0.21.0";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -314,6 +314,43 @@ module.exports = plugin.defineWindow((ctx) => {
         return serverKey();
     }
 
+    // automation 的 to.session 必须属于执行它的 server，否则 server 会新建会话跑 prompt。
+    // 校验会话确实在该 server 上，并只保留管家所在 server 的一份同名任务。
+    async function sessionOnServer(sessionID, server) {
+        try {
+            const info = await request("GET", `/api/session/${Server.EncodeUri(sessionID)}`, undefined, 10, server);
+            return Boolean(info?.id);
+        } catch (error) {
+            return false;
+        }
+    }
+
+    let prunedFor = null;
+
+    async function pruneForeignAutomations(keepServer) {
+        if (prunedFor === keepServer) return;
+        prunedFor = keepServer;
+        const names = new Set([DIGEST_AUTOMATION, WEEKLY_AUTOMATION]);
+        let servers = [];
+        try {
+            servers = Servers?.List?.() || [];
+        } catch (error) {
+            servers = [];
+        }
+        for (const info of servers) {
+            if (!info?.key || info.key === keepServer) continue;
+            try {
+                const list = await request("GET", "/api/experimental/automation", undefined, 10, info.key);
+                const foreign = (Array.isArray(list) ? list : []).filter((item) => names.has(item.name));
+                for (const item of foreign) {
+                    await request("DELETE", `/api/experimental/automation/${Server.EncodeUri(item.id)}`, undefined, 10, info.key);
+                }
+            } catch (error) {
+                // 该 server 不可达：跳过
+            }
+        }
+    }
+
     // ---- 早间巡检：automation 在服务器端生成 ~/.butler/digest.json，插件读取后并入看板 ----
     const DIGEST_AUTOMATION = "butler-morning-digest";
     const DIGEST_PROMPT = [
@@ -439,7 +476,10 @@ module.exports = plugin.defineWindow((ctx) => {
         const server = target.serverId || serverKey();
         const stamp = `${server}:${target.id}`;
         if (digestRegisteredFor === stamp) return;
+        // 目标会话必须属于该 server，否则 automation 会 fallback 新建会话
+        if (!await sessionOnServer(target.id, server)) return;
         digestRegisteredFor = stamp;
+        void pruneForeignAutomations(server);
         try {
             const existing = await request("GET", "/api/experimental/automation", undefined, 10, server);
             const mine = (Array.isArray(existing) ? existing : []).filter((item) => item.name === DIGEST_AUTOMATION);
@@ -551,7 +591,10 @@ module.exports = plugin.defineWindow((ctx) => {
         const server = target.serverId || serverKey();
         const stamp = `${server}:${target.id}:${weeklyAuto.Get()}`;
         if (weeklyRegisteredFor === stamp) return;
+        // 目标会话必须属于该 server，否则 automation 会 fallback 新建会话
+        if (!await sessionOnServer(target.id, server)) return;
         weeklyRegisteredFor = stamp;
+        void pruneForeignAutomations(server);
         try {
             const existing = await request("GET", "/api/experimental/automation", undefined, 10, server);
             const mine = (Array.isArray(existing) ? existing : []).filter((item) => item.name === WEEKLY_AUTOMATION);
