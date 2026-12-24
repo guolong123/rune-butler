@@ -94,6 +94,7 @@ butler spawn --match "<关键词>" --type <类型> --title "<标题>" --brief <�
 
 ## 更新日志
 
+- **v0.24.5**：右栏展示条数调大——报告卡片 2→5 期、最近完成 4→10 条
 - **v0.24.4**：根治 `This session isn't open in OpenCode (Rune)`——sendToButler 不再回退到未打开会话；定时 automation 每次轻量核对并纠正指向，无打开管家时删除同名任务避免唤醒已关闭会话
 - **v0.24.3**：巡检/周报 automation 固定指向在 Rune 中打开的管家会话，不再随路由会话漂移与每次切换重复注册弹窗
 - **v0.24.2**：管家通知只投递给在 Rune 中打开的会话（activeButler）、回声抑制（响应插件通知的看板维护不再回报）、回报模板改用 MCP 工具并提示豁免、修正 agent frontmatter 旧表述；skill 3.14.0 / agent 1.3.0

@@ -5,14 +5,14 @@ const { registerButlerTools } = require("./tools");
 const { SKILL_VERSION, SKILL_MD, utf8ToBase64, installCommand } = require("./skill");
 const { AGENT_VERSION, AGENT_NAME, AGENT_MD, installCommand: agentInstallCommand } = require("./agent");
 
-const version = "0.24.4";
+const version = "0.24.5";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 const UNKNOWN_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
 const MAX_ATTENTION = 8;
 const MAX_RUNNING = 10;
-const MAX_DONE = 4;
+const MAX_DONE = 10;
 // 已完成条目的附件保留 30 天，之后自动清理；全局容量上限 500MB（只从已完成条目里回收）
 const ATTACH_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const ATTACH_MAX_TOTAL_MB = 500;
@@ -1933,7 +1933,7 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     function reportsCard(grow) {
-        const list = reportEntries().slice(0, 2);
+        const list = reportEntries().slice(0, 5);
         return card("card-weeklies", "报告", [
             ...(list.length ? list.map((report) => ui.row({
                 key: `report-${report.kind}-${report.id}`, align: "center", gap: 6, w: "full", h: 20,
