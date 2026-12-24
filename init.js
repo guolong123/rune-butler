@@ -5,7 +5,7 @@ const { registerButlerTools } = require("./tools");
 const { SKILL_VERSION, utf8ToBase64, installCommand } = require("./skill");
 const { AGENT_VERSION, AGENT_NAME, installCommand: agentInstallCommand } = require("./agent");
 
-const version = "0.22.1";
+const version = "0.23.0";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -42,6 +42,8 @@ module.exports = plugin.defineWindow((ctx) => {
     const weeklies = Store.Value("butler-weeklies", []);
     const dailies = Store.Value("butler-dailies", []);
     const weeklyAuto = Store.Value("butler-weekly-auto", false);
+    // 派活登记（替代服务器本地 ~/.butler/jobs.json，与具体节点解耦）
+    const dispatchJobs = Store.Value("butler-jobs", []);
     const changed = ctx.CreateSignal();
     const scanChanged = ctx.CreateSignal();
     const entry = ctx.CreateEditor();
@@ -700,10 +702,105 @@ module.exports = plugin.defineWindow((ctx) => {
         if (sessionID) execOf(sessionID).butler = true;
     }
 
+    // ---- 派活（MCP 内建，不依赖任何节点上的 CLI） ----
+    function updateDispatchJob(sessionID, status) {
+        const jobs = Array.isArray(dispatchJobs.Get()) ? dispatchJobs.Get() : [];
+        const next = jobs.map((job) => (job.session?.id === sessionID
+            ? { ...job, status, updatedAt: Date.now() }
+            : job));
+        if (JSON.stringify(next) !== JSON.stringify(jobs)) dispatchJobs.Set(next);
+    }
+
+    function recordDispatchJob(sessionID, { title, directory, server, action }) {
+        const jobs = Array.isArray(dispatchJobs.Get()) ? dispatchJobs.Get() : [];
+        const existing = jobs.find((job) => job.session?.id === sessionID);
+        const entry = {
+            id: existing?.id || System.RandomId().slice(0, 8),
+            title: title || existing?.title || "",
+            session: { id: sessionID },
+            directory: directory || existing?.directory || "",
+            server: server || existing?.server || "",
+            status: "running",
+            action,
+            createdAt: existing?.createdAt || Date.now(),
+            updatedAt: Date.now(),
+            runs: [...(existing?.runs || []), { at: Date.now(), title: title || "" }].slice(-20),
+        };
+        dispatchJobs.Set([entry, ...jobs.filter((job) => job.session?.id !== sessionID)].slice(0, 100));
+        return entry;
+    }
+
+    async function postPrompt(sessionID, text, server) {
+        await Server.RequestAsync(
+            "POST", `/api/session/${Server.EncodeUri(sessionID)}/prompt`,
+            { text }, { server: server || serverKey(), timeout: 30 },
+        );
+    }
+
+    async function dispatchTask({ title, brief, session_id, match, directory, model, agent, server, no_reuse }) {
+        if (!String(brief || "").trim()) throw new Error("brief is required.");
+        const target = server || serverKey();
+
+        // 1. 显式指定会话 → 直接续接
+        if (session_id) {
+            await postPrompt(session_id, brief, target);
+            const job = recordDispatchJob(session_id, { title, directory, server: target, action: "sent" });
+            return { action: "sent", session_id, job_id: job.id, title: title || "" };
+        }
+
+        // 2. 语义匹配已有会话（与 CLI --match 一致）
+        if (!no_reuse) {
+            const keyword = String(match || title || "").trim();
+            if (keyword) {
+                const candidates = await listSessions({ query: keyword, directory: directory || "", limit: 10 });
+                for (const cand of candidates) {
+                    if (!cand.score) continue;
+                    const busy = await sessionBusy(cand.id, target);
+                    if (busy) continue;
+                    await postPrompt(cand.id, brief, target);
+                    const job = recordDispatchJob(cand.id, { title, directory: cand.directory, server: target, action: "matched" });
+                    return { action: "matched", session_id: cand.id, job_id: job.id, matched_title: cand.title };
+                }
+            }
+        }
+
+        // 3. 新建会话
+        const body = { title: title || "butler 派活", location: { directory: directory || resolveHome() || "" } };
+        const useModel = model || modelPref.Get();
+        if (useModel) {
+            const [providerID, ...rest] = String(useModel).split("/");
+            const id = rest.join("/");
+            if (id) body.model = { providerID, id };
+        }
+        if (agent) body.agent = agent;
+        const response = await Server.RequestAsync("POST", "/api/session", body, { server: target, timeout: 30 });
+        const created = response?.json?.data ?? response?.json ?? response;
+        const sessionID = created?.id;
+        if (!sessionID) throw new Error(`创建会话失败：${JSON.stringify(created).slice(0, 200)}`);
+        await postPrompt(sessionID, brief, target);
+        const job = recordDispatchJob(sessionID, { title, directory, server: target, action: "spawned" });
+        return { action: "spawned", session_id: sessionID, job_id: job.id };
+    }
+
+    async function sessionBusy(sessionID, server) {
+        try {
+            const response = await Server.RequestAsync(
+                "GET", `/api/session/${Server.EncodeUri(sessionID)}`,
+                undefined, { server: server || serverKey(), timeout: 10 },
+            );
+            const info = response?.json?.data ?? response?.json;
+            const t = info?.time || {};
+            return Boolean(info && ((t.busy || 0) > (t.idle || 0)));
+        } catch (error) {
+            return false;
+        }
+    }
+
     // worker 是否值得回报：Rune 中打开的会话，或在 ~/.butler/jobs.json 登记的 worker
     let jobsCache = { at: 0, ids: new Set() };
     async function watchedSession(sessionID) {
         if (Sessions.Open().some((item) => item.id === sessionID)) return true;
+        if ((dispatchJobs.Get() || []).some((job) => job.session?.id === sessionID)) return true;
         if (Date.now() - jobsCache.at > 60 * 1000) {
             jobsCache = { at: Date.now(), ids: new Set() };
             try {
@@ -955,6 +1052,7 @@ module.exports = plugin.defineWindow((ctx) => {
             if (deliver) {
                 void reportToButler(butler, sessionID, outcome, state.tools, eventServer);
             }
+            updateDispatchJob(sessionID, outcome);
             state.butler = false;
             state.tools = [];
         }
@@ -2621,7 +2719,7 @@ module.exports = plugin.defineWindow((ctx) => {
     }
     tick();
 
-    registerButlerTools(ctx, { todos, System, scan, resolveServer, markCall: markButlerCall, digest: () => ingestDigest(true), materialize: materializeAttachment, readAttachment, listSessions });
+    registerButlerTools(ctx, { todos, System, scan, resolveServer, markCall: markButlerCall, digest: () => ingestDigest(true), materialize: materializeAttachment, readAttachment, listSessions, dispatchTask, sendPrompt: postPrompt, stopSession: (sessionID, server) => Server.RequestAsync("POST", `/api/session/${Server.EncodeUri(sessionID)}/interrupt`, undefined, { server: server || serverKey(), timeout: 15 }), getDispatchJobs: () => (Array.isArray(dispatchJobs.Get()) ? dispatchJobs.Get() : []) });
 
     void syncSkill();
     void syncAgent();

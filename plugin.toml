@@ -1,6 +1,6 @@
 id = "butler"
 name = "Butler 管家"
-version = "0.22.1"
+version = "0.23.0"
 contract = "1.15"
 description = "跨会话待验收工作台：项目分组看板、状态流转、会话健康扫描、附件与 agent 协作"
 homepage = "https://github.com/guolong123"
@@ -58,6 +58,9 @@ name = "butler-weeklies"
 
 [[stores]]
 name = "butler-dailies"
+
+[[stores]]
+name = "butler-jobs"
 
 [[stores]]
 name = "butler-weekly-auto"

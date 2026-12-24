@@ -74,6 +74,10 @@ const tools = {
     attachment: ["Read the content of one of the USER's local attachments (text only, up to 256 KB). Call butler_list first to see attachment names for an item.", { id: string, name: { type: "string", minLength: 1 } }, ["id", "name"]],
     digest: ["Force-read the morning digest (~/.butler/digest.json) and merge it into the workbench. Returns diagnostics (home, read, parsed, items, added, updated, error).", {}, []],
     scan: ["Scan connected OpenCode sessions and return attention signals: running sessions, recently interrupted/failed sessions. Call this before adding todos to keep the workbench accurate.", {}, []],
+    dispatch: ["Dispatch a task to a worker session WITHOUT needing any local CLI. Pass session_id to continue a known session; pass match/title to reuse a matching historical session; otherwise a new session is created. The task brief is self-contained (goal, context, acceptance criteria, constraints, report format).", { title: string, brief: { type: "string", minLength: 1 }, session_id: string, match: string, directory: string, model: string, agent: string, server: string, no_reuse: { type: "boolean" } }, ["brief"]],
+    jobs: ["List worker sessions dispatched via butler_dispatch with their current status.", { status: string }, []],
+    send: ["Send a text message to an existing OpenCode session (used to relay user replies without doing the work yourself).", { session_id: string, text: { type: "string", minLength: 1 }, server: string }, ["session_id", "text"]],
+    stop: ["Interrupt a running worker session.", { session_id: string, server: string }, ["session_id"]],
     sessions: ["Search historical OpenCode sessions by title/directory keyword BEFORE spawning a worker, so you can continue an existing session and keep its context. Returns { id, title, directory, outcome, updated, priority, todos } sorted by relevance then recency.", { query: string, directory: string, limit: { type: "number" } }, []],
 };
 
@@ -84,7 +88,7 @@ function findTodo(items, id) {
 }
 
 function registerButlerTools(ctx, deps) {
-    const { todos, System, scan, resolveServer, markCall, listSessions } = deps;
+    const { todos, System, scan, resolveServer, markCall, listSessions, dispatchTask, sendPrompt, stopSession, getDispatchJobs } = deps;
 
     async function call(name, args, context) {
         if (["add", "update", "done", "remove"].includes(name)) markCall?.(context?.sessionId);
@@ -129,6 +133,25 @@ function registerButlerTools(ctx, deps) {
             return todo;
         }
 
+        if (name === "dispatch") {
+            if (!dispatchTask) throw new Error("butler_dispatch 不可用（请重装最新版插件）");
+            const result = await dispatchTask(args);
+            return result;
+        }
+        if (name === "jobs") {
+            const jobs = getDispatchJobs ? getDispatchJobs() : [];
+            return { total: jobs.length, jobs: args.status ? jobs.filter((j) => j.status === args.status) : jobs };
+        }
+        if (name === "send") {
+            if (!sendPrompt) throw new Error("butler_send 不可用");
+            await sendPrompt(args.session_id, args.text, args.server);
+            return { sent: true, session_id: args.session_id };
+        }
+        if (name === "stop") {
+            if (!stopSession) throw new Error("butler_stop 不可用");
+            await stopSession(args.session_id, args.server);
+            return { interrupted: true, session_id: args.session_id };
+        }
         if (name === "sessions") {
             if (!listSessions) return { sessions: [], error: "not available" };
             const found = await listSessions({ query: args.query || "", directory: args.directory || "", limit: args.limit || 20 });

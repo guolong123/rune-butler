@@ -48,6 +48,10 @@
 | `butler_done` | `{ id }` |
 | `butler_remove` | `{ id }` |
 | `butler_attachment` | `{ id, name }` — 读取本地附件文本内容（≤256KB） |
+| `butler_dispatch` | `{ title, brief, session_id?, match?, directory?, model?, agent?, server?, no_reuse? }` — 派活：续接/匹配/新建（不依赖 CLI） |
+| `butler_jobs` | `{ status? }` — 派活记录与状态 |
+| `butler_send` | `{ session_id, text, server? }` — 向会话转达消息 |
+| `butler_stop` | `{ session_id, server? }` — 中断会话 |
 | `butler_sessions` | `{ query?, directory?, limit? }` — 按关键词/目录检索历史会话（派活前必查） |
 | `butler_scan` | `{}` |
 | `butler_digest` | `{}` |
@@ -90,6 +94,7 @@ butler spawn --match "<关键词>" --type <类型> --title "<标题>" --brief <�
 
 ## 更新日志
 
+- **v0.23.0**：MCP 内建派活工具（不依赖节点 CLI）——`butler_dispatch`（续接/匹配/新建）、`butler_jobs`、`butler_send`、`butler_stop`；派活记录改存插件 Store（butler-jobs），回报监听同步识别；skill 3.13.0、agent 1.2.0
 - **v0.22.1**：修复 `butler_sessions` 未 await 异步 `listSessions` 导致的 TypeError
 - **v0.22.0**：会话索引与续接——新增 MCP `butler_sessions`；CLI `butler sessions` 与 `butler spawn --match`（按关键词/目录匹配已有会话并续接，避免重复新建）；skill 3.12.0 与 butler agent 1.1.0 写死「派活前先查历史会话」
 - **v0.21.0**：修复 automation 跨 server 错位（绑定会话不属于执行 server 时 server 会新建会话）——注册前校验会话同 server，并清理其它 server 上的同名巡检/周报任务
