@@ -5,7 +5,7 @@ const { registerButlerTools } = require("./tools");
 const { SKILL_VERSION, utf8ToBase64, installCommand } = require("./skill");
 const { AGENT_VERSION, AGENT_NAME, installCommand: agentInstallCommand } = require("./agent");
 
-const version = "0.23.1";
+const version = "0.23.2";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -88,8 +88,16 @@ module.exports = plugin.defineWindow((ctx) => {
     // 版本守卫按 server 记录，避免一个节点同步后屏蔽其它节点。
     const SYNC_AUTOMATION = "butler-skill-sync";
     const SYNC_AGENT_AUTOMATION = "butler-agent-sync";
-    let syncingSkill = false;
-    let syncingAgent = false;
+    // 不使用全局布尔锁：首次调用若挂起会永久屏蔽后续同步（含强制命令）。
+    // 改为按 server 记录最近一次错误，便于诊断；automation 注册本身幂等，可并发重入。
+    const syncErrors = Store.Value("butler-sync-errors", {});
+    // 仅抑制同一 server 同一任务的并发重复调用，绝不永久锁死
+    const syncInFlight = new Set();
+
+    function recordSyncError(key, message) {
+        const next = { ...(syncErrors.Get() || {}), [key]: String(message || "unknown").slice(0, 300) };
+        syncErrors.Set(next);
+    }
 
     function versionMap(store) {
         const value = store.Get();
@@ -107,64 +115,101 @@ module.exports = plugin.defineWindow((ctx) => {
         store.Set(next);
     }
 
+    function withTimeout(promise, ms, label) {
+        let timer;
+        return Promise.race([
+            promise,
+            new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} 超时（${ms}s）`)), ms * 1000); }),
+        ]).finally(() => clearTimeout(timer));
+    }
+
+    // 候选 server key：优先目标 serverId，失败时补试 Servers.List() 中的本地节点地址
+    function candidateServers(serverId) {
+        const out = [];
+        const add = (key) => { if (key && !out.includes(key)) out.push(key); };
+        add(serverId);
+        try {
+            for (const info of Servers?.List?.() || []) {
+                if (info?.isLocal) add(info.key);
+            }
+        } catch (error) {
+            // 忽略
+        }
+        add(endpointOf(serverId));
+        return out;
+    }
+
     async function syncOneAutomation({ name, command, versionStore, version, label, session, force }) {
         const target = session || Sessions.Routed();
-        if (!target?.id) return;
-        const serverId = target.serverId || serverKey();
-        if (!serverId) return;
-        // 先检查该 server 上是否真的存在对应的同步任务（幂等补同步）
-        let list = [];
+        if (!target?.id) return false;
+        const primary = target.serverId || serverKey();
+        const candidates = candidateServers(primary);
+        if (!candidates.length) return false;
+        const flightKey = `${candidates[0]}:${name}`;
+        if (syncInFlight.has(flightKey)) return false;
+        syncInFlight.add(flightKey);
+
+        let lastError = null;
         try {
-            const existing = await request("GET", "/api/experimental/automation", undefined, 15, serverId);
-            list = Array.isArray(existing) ? existing : [];
-        } catch (error) {
-            return;
+            for (const serverId of candidates) {
+                try {
+                    let list = [];
+                    // GET 失败不静默放弃：视为列表未知，仍尝试重建
+                    try {
+                        const existing = await withTimeout(
+                            request("GET", "/api/experimental/automation", undefined, 10, serverId),
+                            15, "读取 automation",
+                        );
+                        list = Array.isArray(existing) ? existing : [];
+                    } catch (error) {
+                        lastError = error;
+                    }
+                    const sameCommand = list.some((item) => item.name === name && item.action?.command === command);
+                    if (!force && versionMap(versionStore)[serverId] === version && sameCommand) return true;
+                    for (const item of list.filter((a) => a.name === name)) {
+                        await withTimeout(
+                            request("DELETE", `/api/experimental/automation/${Server.EncodeUri(item.id)}`, undefined, 10, serverId),
+                            15, "删除旧 automation",
+                        );
+                    }
+                    await withTimeout(
+                        request("POST", "/api/experimental/automation", {
+                            sessionID: target.id,
+                            name,
+                            trigger: { type: "at", at: "in 1 minute" },
+                            action: { type: "shell", command },
+                        }, 10, serverId),
+                        20, "注册 automation",
+                    );
+                    setServerVersion(versionStore, serverId, version);
+                    Toast?.Info?.(`${label} 已注册`, `约 1 分钟后同步到当前节点（${endpointOf(serverId)}）`);
+                    return true;
+                } catch (error) {
+                    lastError = error;
+                }
+            }
+            recordSyncError(name, `${label}: ${lastError?.message || lastError}`);
+            Toast?.Error?.(`${label} 同步失败`, String(lastError?.message || lastError).slice(0, 160));
+            return false;
+        } finally {
+            syncInFlight.delete(flightKey);
         }
-        const sameCommand = list.some((item) => item.name === name && item.action?.command === command);
-        if (!force && versionMap(versionStore)[serverId] === version && sameCommand) return;
-        for (const item of list.filter((a) => a.name === name)) {
-            await request("DELETE", `/api/experimental/automation/${Server.EncodeUri(item.id)}`, undefined, 15, serverId);
-        }
-        await request("POST", "/api/experimental/automation", {
-            sessionID: target.id,
-            name,
-            trigger: { type: "at", at: "in 1 minute" },
-            action: { type: "shell", command },
-        }, 15, serverId);
-        setServerVersion(versionStore, serverId, version);
-        Toast?.Info?.(`${label} 已注册`, `约 1 分钟后同步到当前节点（${endpointOf(serverId)}）`);
     }
 
     async function syncSkill(session, force = false) {
-        if (syncingSkill) return;
-        syncingSkill = true;
-        try {
-            await syncOneAutomation({
-                name: SYNC_AUTOMATION, command: installCommand(),
-                versionStore: skillVersion, version: SKILL_VERSION,
-                label: "管家 skill", session, force,
-            });
-        } catch (error) {
-            // 静默失败：下个会话路由时自动重试，也可用命令手动同步
-        } finally {
-            syncingSkill = false;
-        }
+        return syncOneAutomation({
+            name: SYNC_AUTOMATION, command: installCommand(),
+            versionStore: skillVersion, version: SKILL_VERSION,
+            label: "管家 skill", session, force,
+        });
     }
 
     async function syncAgent(session, force = false) {
-        if (syncingAgent) return;
-        syncingAgent = true;
-        try {
-            await syncOneAutomation({
-                name: SYNC_AGENT_AUTOMATION, command: agentInstallCommand(),
-                versionStore: agentVersion, version: AGENT_VERSION,
-                label: "管家 agent", session, force,
-            });
-        } catch (error) {
-            // 静默失败：下个会话路由时自动重试，也可用命令手动同步
-        } finally {
-            syncingAgent = false;
-        }
+        return syncOneAutomation({
+            name: SYNC_AGENT_AUTOMATION, command: agentInstallCommand(),
+            versionStore: agentVersion, version: AGENT_VERSION,
+            label: "管家 agent", session, force,
+        });
     }
 
     async function syncAllToCurrentNode() {
