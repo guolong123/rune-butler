@@ -5,7 +5,7 @@ const { registerButlerTools } = require("./tools");
 const { SKILL_VERSION, SKILL_MD, utf8ToBase64, installCommand } = require("./skill");
 const { AGENT_VERSION, AGENT_NAME, AGENT_MD, installCommand: agentInstallCommand } = require("./agent");
 
-const version = "0.24.3";
+const version = "0.24.4";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -551,7 +551,6 @@ module.exports = plugin.defineWindow((ctx) => {
 
     let homeDir = null;
     let digestCheckedAt = 0;
-    let digestRegisteredFor = null;
 
     async function resolveHome() {
         if (homeDir) return homeDir;
@@ -645,34 +644,47 @@ module.exports = plugin.defineWindow((ctx) => {
         return result;
     }
 
-    async function ensureDigestAutomation() {
-        if (!digestAuto.Get()) return;
-        // 固定指向在 Rune 中打开的管家会话，不随当前路由会话漂移
+    // 定时 automation 统一维护：始终指向「在 Rune 中打开的管家会话」。
+    // 每次轻量核对，发现缺失/指向漂移就纠正；已正确则零动作、零弹窗。
+    // 没有打开管家时删除同名任务，避免定时唤醒已关闭会话导致全部 MCP 调用失败。
+    async function ensureScheduledAutomation({ name, prompt, cron, enabled, label }) {
         const butler = activeButler();
-        if (!butler?.id) return;
-        const server = butler.server || serverKey();
-        const stamp = `${server}:${butler.id}:on`;
-        if (digestRegisteredFor === stamp) return;
-        if (!await sessionOnServer(butler.id, server)) return;
-        digestRegisteredFor = stamp;
-        void pruneForeignAutomations(server);
+        const server = butler?.server || serverKey();
+        const wantSession = enabled && butler?.id ? butler.id : null;
+        let list = [];
         try {
             const existing = await request("GET", "/api/experimental/automation", undefined, 10, server);
-            const mine = (Array.isArray(existing) ? existing : []).filter((item) => item.name === DIGEST_AUTOMATION);
-            if (mine.some((item) => item.action?.to?.session === butler.id)) return;
-            // 同名但发给了别的会话：删掉重建，保证只指向管家
+            list = Array.isArray(existing) ? existing : [];
+        } catch (error) {
+            return;
+        }
+        const mine = list.filter((item) => item.name === name);
+        if (wantSession) {
+            if (mine.some((item) => item.action?.to?.session === wantSession)) return;
+            if (!await sessionOnServer(wantSession, server)) return;
+            void pruneForeignAutomations(server);
             for (const item of mine) {
                 await request("DELETE", `/api/experimental/automation/${Server.EncodeUri(item.id)}`, undefined, 10, server);
             }
             await request("POST", "/api/experimental/automation", {
-                sessionID: butler.id,
-                name: DIGEST_AUTOMATION,
-                trigger: { type: "cron", cron: "0 9 * * *", tz: "Asia/Shanghai" },
-                action: { type: "prompt", prompt: DIGEST_PROMPT, to: { session: butler.id } },
+                sessionID: wantSession,
+                name,
+                trigger: { type: "cron", cron, tz: "Asia/Shanghai" },
+                action: { type: "prompt", prompt, to: { session: wantSession } },
             }, 10, server);
-        } catch (error) {
-            digestRegisteredFor = null; // 下次路由变化再试
+            if (label) Toast?.Info?.(`${label} 已注册`, `指向已打开的管家会话（${endpointOf(server)}）`);
+        } else {
+            for (const item of mine) {
+                await request("DELETE", `/api/experimental/automation/${Server.EncodeUri(item.id)}`, undefined, 10, server);
+            }
         }
+    }
+
+    async function ensureDigestAutomation() {
+        await ensureScheduledAutomation({
+            name: DIGEST_AUTOMATION, prompt: DIGEST_PROMPT,
+            cron: "0 9 * * *", enabled: digestAuto.Get(), label: "",
+        });
     }
 
     // ---- 周报：automation 在服务器端追加 ~/.butler/weeklies.json，插件读取后展示 ----
@@ -692,7 +704,6 @@ module.exports = plugin.defineWindow((ctx) => {
     ].join("\n");
 
     let weeklyCheckedAt = 0;
-    let weeklyRegisteredFor = null;
 
     function normalizeWeekly(item, index) {
         if (!item || typeof item !== "object") return null;
@@ -762,33 +773,10 @@ module.exports = plugin.defineWindow((ctx) => {
     const ingestDailies = (force) => ingestReportFile(dailies, "dailies.json", dailyIngest, force);
 
     async function ensureWeeklyAutomation() {
-        const on = weeklyAuto.Get();
-        const butler = activeButler();
-        if (!on || !butler?.id) return;
-        // 固定指向在 Rune 中打开的管家会话，不随当前路由会话漂移
-        const server = butler.server || serverKey();
-        const stamp = `${server}:${butler.id}:${on}`;
-        if (weeklyRegisteredFor === stamp) return;
-        if (!await sessionOnServer(butler.id, server)) return;
-        weeklyRegisteredFor = stamp;
-        void pruneForeignAutomations(server);
-        try {
-            const existing = await request("GET", "/api/experimental/automation", undefined, 10, server);
-            const mine = (Array.isArray(existing) ? existing : []).filter((item) => item.name === WEEKLY_AUTOMATION);
-            if (mine.some((item) => item.action?.to?.session === butler.id)) return;
-            for (const item of mine) {
-                await request("DELETE", `/api/experimental/automation/${Server.EncodeUri(item.id)}`, undefined, 10, server);
-            }
-            await request("POST", "/api/experimental/automation", {
-                sessionID: butler.id,
-                name: WEEKLY_AUTOMATION,
-                trigger: { type: "cron", cron: "0 9 * * 1", tz: "Asia/Shanghai" },
-                action: { type: "prompt", prompt: WEEKLY_PROMPT, to: { session: butler.id } },
-            }, 10, server);
-            Toast?.Info?.("周报 automation 已注册", "每周一 9:00 生成");
-        } catch (error) {
-            weeklyRegisteredFor = null; // 下次再试
-        }
+        await ensureScheduledAutomation({
+            name: WEEKLY_AUTOMATION, prompt: WEEKLY_PROMPT,
+            cron: "0 9 * * 1", enabled: weeklyAuto.Get(), label: "周报 automation",
+        });
     }
 
     const DAILY_PROMPT = [
@@ -1995,9 +1983,9 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     async function sendToButler(text) {
-        const butler = activeButler() || butlerSession.Get();
+        const butler = activeButler();
         if (!butler?.id) {
-            Toast?.Error?.("未设置管家会话", "先在会话里运行 /butler-me");
+            Toast?.Error?.("管家会话未在 Rune 中打开", "请先在 Rune 打开管家会话，再运行 /butler-me；否则 MCP 工具不可用");
             return false;
         }
         try {
