@@ -12,7 +12,7 @@ const STATUS_BG = {
     blocked: "status-danger-bg",
     done: "status-success-bg",
 };
-const version = "0.27.3";
+const version = "0.27.4";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -1842,7 +1842,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     ...(sessionTitle ? [ui.text(sessionTitle, { size: 11, color: "text-weaker", truncate: true, grow: 1, minW: 0 })] : [ui.col({ grow: 1 })]),
                     ...(todo.replies?.length ? [ui.text(`${todo.replies.length} 回复`, { size: 11, color: "text-weaker", shrink: false })] : []),
                     ...(open ? [ui.button({
-                        text: "确认通过", size: "small", variant: "primary",
+                        text: "完成", size: "small", variant: "primary",
                         help: "用户确认后标记完成（也可在详情里操作）",
                         onPress: () => toggleDone(todo.id),
                     })] : []),
