@@ -5,7 +5,7 @@ const { registerButlerTools } = require("./tools");
 const { SKILL_VERSION, utf8ToBase64, installCommand } = require("./skill");
 const { AGENT_VERSION, AGENT_NAME, installCommand: agentInstallCommand } = require("./agent");
 
-const version = "0.23.0";
+const version = "0.23.1";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -84,30 +84,66 @@ module.exports = plugin.defineWindow((ctx) => {
         return response.json?.data ?? response.json;
     }
 
-    // 通过一次性 automation（shell action）把 butler skill 写入服务器的 agent skills 目录。
-    // 服务器端没有 skill 安装 API，且 fs/write 只接受 octet-stream，所以走 automation。
+    // 通过一次性 automation（shell action）把 butler skill / agent 写入各 server 的 ~/.config/opencode。
+    // 版本守卫按 server 记录，避免一个节点同步后屏蔽其它节点。
     const SYNC_AUTOMATION = "butler-skill-sync";
+    const SYNC_AGENT_AUTOMATION = "butler-agent-sync";
     let syncingSkill = false;
+    let syncingAgent = false;
 
-    async function syncSkill(session) {
-        if (syncingSkill || skillVersion.Get() === SKILL_VERSION) return;
+    function versionMap(store) {
+        const value = store.Get();
+        return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+    }
+
+    function setServerVersion(store, serverId, ver) {
+        store.Set({ ...versionMap(store), [serverId]: ver });
+    }
+
+    function clearServerVersion(store, serverId) {
+        if (!serverId) { store.Set({}); return; }
+        const next = versionMap(store);
+        delete next[serverId];
+        store.Set(next);
+    }
+
+    async function syncOneAutomation({ name, command, versionStore, version, label, session, force }) {
         const target = session || Sessions.Routed();
-        if (!target?.id || !target?.serverId) return;
+        if (!target?.id) return;
+        const serverId = target.serverId || serverKey();
+        if (!serverId) return;
+        // 先检查该 server 上是否真的存在对应的同步任务（幂等补同步）
+        let list = [];
+        try {
+            const existing = await request("GET", "/api/experimental/automation", undefined, 15, serverId);
+            list = Array.isArray(existing) ? existing : [];
+        } catch (error) {
+            return;
+        }
+        const sameCommand = list.some((item) => item.name === name && item.action?.command === command);
+        if (!force && versionMap(versionStore)[serverId] === version && sameCommand) return;
+        for (const item of list.filter((a) => a.name === name)) {
+            await request("DELETE", `/api/experimental/automation/${Server.EncodeUri(item.id)}`, undefined, 15, serverId);
+        }
+        await request("POST", "/api/experimental/automation", {
+            sessionID: target.id,
+            name,
+            trigger: { type: "at", at: "in 1 minute" },
+            action: { type: "shell", command },
+        }, 15, serverId);
+        setServerVersion(versionStore, serverId, version);
+        Toast?.Info?.(`${label} 已注册`, `约 1 分钟后同步到当前节点（${endpointOf(serverId)}）`);
+    }
+
+    async function syncSkill(session, force = false) {
+        if (syncingSkill) return;
         syncingSkill = true;
         try {
-            const existing = await request("GET", "/api/experimental/automation", undefined, 15, target.serverId);
-            const list = Array.isArray(existing) ? existing : [];
-            for (const item of list.filter((a) => a.name === SYNC_AUTOMATION)) {
-                await request("DELETE", `/api/experimental/automation/${Server.EncodeUri(item.id)}`, undefined, 15, target.serverId);
-            }
-            await request("POST", "/api/experimental/automation", {
-                sessionID: target.id,
-                name: SYNC_AUTOMATION,
-                trigger: { type: "at", at: "in 1 minute" },
-                action: { type: "shell", command: installCommand() },
-            }, 15, target.serverId);
-            skillVersion.Set(SKILL_VERSION);
-            Toast?.Info?.("管家 skill 已注册", "约 1 分钟后同步到服务器");
+            await syncOneAutomation({
+                name: SYNC_AUTOMATION, command: installCommand(),
+                versionStore: skillVersion, version: SKILL_VERSION,
+                label: "管家 skill", session, force,
+            });
         } catch (error) {
             // 静默失败：下个会话路由时自动重试，也可用命令手动同步
         } finally {
@@ -115,34 +151,28 @@ module.exports = plugin.defineWindow((ctx) => {
         }
     }
 
-    // 通过一次性 automation（shell action）把 butler agent 定义写入服务器的 agent 目录。
-    const SYNC_AGENT_AUTOMATION = "butler-agent-sync";
-    let syncingAgent = false;
-
-    async function syncAgent(session) {
-        if (syncingAgent || agentVersion.Get() === AGENT_VERSION) return;
-        const target = session || Sessions.Routed();
-        if (!target?.id || !target?.serverId) return;
+    async function syncAgent(session, force = false) {
+        if (syncingAgent) return;
         syncingAgent = true;
         try {
-            const existing = await request("GET", "/api/experimental/automation", undefined, 15, target.serverId);
-            const list = Array.isArray(existing) ? existing : [];
-            for (const item of list.filter((a) => a.name === SYNC_AGENT_AUTOMATION)) {
-                await request("DELETE", `/api/experimental/automation/${Server.EncodeUri(item.id)}`, undefined, 15, target.serverId);
-            }
-            await request("POST", "/api/experimental/automation", {
-                sessionID: target.id,
-                name: SYNC_AGENT_AUTOMATION,
-                trigger: { type: "at", at: "in 1 minute" },
-                action: { type: "shell", command: agentInstallCommand() },
-            }, 15, target.serverId);
-            agentVersion.Set(AGENT_VERSION);
-            Toast?.Info?.("管家 agent 已注册", "约 1 分钟后同步；之后运行命令「重载服务器配置」生效");
+            await syncOneAutomation({
+                name: SYNC_AGENT_AUTOMATION, command: agentInstallCommand(),
+                versionStore: agentVersion, version: AGENT_VERSION,
+                label: "管家 agent", session, force,
+            });
         } catch (error) {
             // 静默失败：下个会话路由时自动重试，也可用命令手动同步
         } finally {
             syncingAgent = false;
         }
+    }
+
+    async function syncAllToCurrentNode() {
+        const routed = Sessions.Routed();
+        const serverId = routed?.serverId || serverKey();
+        clearServerVersion(skillVersion, serverId);
+        clearServerVersion(agentVersion, serverId);
+        await Promise.all([syncSkill(routed, true), syncAgent(routed, true)]);
     }
 
     // 把默认模型同步到服务器的 ~/.butler/config.json（butler CLI 读取它作为 spawn 默认模型）
@@ -2640,10 +2670,11 @@ module.exports = plugin.defineWindow((ctx) => {
     });
 
     ctx.AddCommand({
-        id: "sync-skill", title: "Butler: 重新同步 skill 到服务器",
+        id: "sync-skill", title: "Butler: 重新同步 skill 到当前节点",
         run: () => {
-            skillVersion.Set("");
-            void syncSkill();
+            const routed = Sessions.Routed();
+            clearServerVersion(skillVersion, routed?.serverId || serverKey());
+            void syncSkill(routed, true);
         },
     });
 
@@ -2654,11 +2685,17 @@ module.exports = plugin.defineWindow((ctx) => {
     });
 
     ctx.AddCommand({
-        id: "sync-agent", title: "Butler: 重新同步管家 agent 到服务器",
+        id: "sync-agent", title: "Butler: 重新同步管家 agent 到当前节点",
         run: () => {
-            agentVersion.Set("");
-            void syncAgent();
+            const routed = Sessions.Routed();
+            clearServerVersion(agentVersion, routed?.serverId || serverKey());
+            void syncAgent(routed, true);
         },
+    });
+
+    ctx.AddCommand({
+        id: "sync-node", title: "Butler: 重新同步 skill/agent 到当前节点",
+        run: () => void syncAllToCurrentNode(),
     });
 
     ctx.AddCommand({
