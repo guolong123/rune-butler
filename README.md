@@ -94,6 +94,7 @@ butler spawn --match "<关键词>" --type <类型> --title "<标题>" --brief <�
 
 ## 更新日志
 
+- **v0.24.3**：巡检/周报 automation 固定指向在 Rune 中打开的管家会话，不再随路由会话漂移与每次切换重复注册弹窗
 - **v0.24.2**：管家通知只投递给在 Rune 中打开的会话（activeButler）、回声抑制（响应插件通知的看板维护不再回报）、回报模板改用 MCP 工具并提示豁免、修正 agent frontmatter 旧表述；skill 3.14.0 / agent 1.3.0
 - **v0.24.1**：修复本机直写时 `$HOME` 字面量未展开导致 `mkdir: $HOME: Read-only file system` 的 bug；错误诊断补上实际 HOME
 - **v0.24.0**：本机节点改用 Process 能力直接写 Mac 本地 skill/agent 文件（绕开 server 端 shell automation 权限阻塞），远程节点仍走 automation；幂等比对+文件丢失自动补写

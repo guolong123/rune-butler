@@ -5,7 +5,7 @@ const { registerButlerTools } = require("./tools");
 const { SKILL_VERSION, SKILL_MD, utf8ToBase64, installCommand } = require("./skill");
 const { AGENT_VERSION, AGENT_NAME, AGENT_MD, installCommand: agentInstallCommand } = require("./agent");
 
-const version = "0.24.2";
+const version = "0.24.3";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -645,33 +645,33 @@ module.exports = plugin.defineWindow((ctx) => {
         return result;
     }
 
-    async function ensureDigestAutomation(session) {
+    async function ensureDigestAutomation() {
         if (!digestAuto.Get()) return;
-        const target = session || Sessions.Routed();
-        if (!target?.id) return;
-        const server = target.serverId || serverKey();
-        const stamp = `${server}:${target.id}`;
+        // 固定指向在 Rune 中打开的管家会话，不随当前路由会话漂移
+        const butler = activeButler();
+        if (!butler?.id) return;
+        const server = butler.server || serverKey();
+        const stamp = `${server}:${butler.id}:on`;
         if (digestRegisteredFor === stamp) return;
-        // 目标会话必须属于该 server，否则 automation 会 fallback 新建会话
-        if (!await sessionOnServer(target.id, server)) return;
+        if (!await sessionOnServer(butler.id, server)) return;
         digestRegisteredFor = stamp;
         void pruneForeignAutomations(server);
         try {
             const existing = await request("GET", "/api/experimental/automation", undefined, 10, server);
             const mine = (Array.isArray(existing) ? existing : []).filter((item) => item.name === DIGEST_AUTOMATION);
-            if (mine.some((item) => item.action?.to?.session === target.id)) return;
-            // 同名但发给了别的会话：删掉重建，保证只看板管家这一处
+            if (mine.some((item) => item.action?.to?.session === butler.id)) return;
+            // 同名但发给了别的会话：删掉重建，保证只指向管家
             for (const item of mine) {
                 await request("DELETE", `/api/experimental/automation/${Server.EncodeUri(item.id)}`, undefined, 10, server);
             }
             await request("POST", "/api/experimental/automation", {
-                sessionID: target.id,
+                sessionID: butler.id,
                 name: DIGEST_AUTOMATION,
                 trigger: { type: "cron", cron: "0 9 * * *", tz: "Asia/Shanghai" },
-                action: { type: "prompt", prompt: DIGEST_PROMPT, to: { session: target.id } },
+                action: { type: "prompt", prompt: DIGEST_PROMPT, to: { session: butler.id } },
             }, 10, server);
         } catch (error) {
-            digestRegisteredFor = null; // 下个路由变化再试
+            digestRegisteredFor = null; // 下次路由变化再试
         }
     }
 
@@ -761,34 +761,29 @@ module.exports = plugin.defineWindow((ctx) => {
     const ingestWeeklies = (force) => ingestReportFile(weeklies, "weeklies.json", weeklyIngest, force);
     const ingestDailies = (force) => ingestReportFile(dailies, "dailies.json", dailyIngest, force);
 
-    async function ensureWeeklyAutomation(session) {
-        const target = session || Sessions.Routed();
-        if (!target?.id) return;
-        const server = target.serverId || serverKey();
-        const stamp = `${server}:${target.id}:${weeklyAuto.Get()}`;
+    async function ensureWeeklyAutomation() {
+        const on = weeklyAuto.Get();
+        const butler = activeButler();
+        if (!on || !butler?.id) return;
+        // 固定指向在 Rune 中打开的管家会话，不随当前路由会话漂移
+        const server = butler.server || serverKey();
+        const stamp = `${server}:${butler.id}:${on}`;
         if (weeklyRegisteredFor === stamp) return;
-        // 目标会话必须属于该 server，否则 automation 会 fallback 新建会话
-        if (!await sessionOnServer(target.id, server)) return;
+        if (!await sessionOnServer(butler.id, server)) return;
         weeklyRegisteredFor = stamp;
         void pruneForeignAutomations(server);
         try {
             const existing = await request("GET", "/api/experimental/automation", undefined, 10, server);
             const mine = (Array.isArray(existing) ? existing : []).filter((item) => item.name === WEEKLY_AUTOMATION);
-            if (!weeklyAuto.Get()) {
-                for (const item of mine) {
-                    await request("DELETE", `/api/experimental/automation/${Server.EncodeUri(item.id)}`, undefined, 10, server);
-                }
-                return;
-            }
-            if (mine.some((item) => item.action?.to?.session === target.id)) return;
+            if (mine.some((item) => item.action?.to?.session === butler.id)) return;
             for (const item of mine) {
                 await request("DELETE", `/api/experimental/automation/${Server.EncodeUri(item.id)}`, undefined, 10, server);
             }
             await request("POST", "/api/experimental/automation", {
-                sessionID: target.id,
+                sessionID: butler.id,
                 name: WEEKLY_AUTOMATION,
                 trigger: { type: "cron", cron: "0 9 * * 1", tz: "Asia/Shanghai" },
-                action: { type: "prompt", prompt: WEEKLY_PROMPT, to: { session: target.id } },
+                action: { type: "prompt", prompt: WEEKLY_PROMPT, to: { session: butler.id } },
             }, 10, server);
             Toast?.Info?.("周报 automation 已注册", "每周一 9:00 生成");
         } catch (error) {
@@ -2864,8 +2859,8 @@ module.exports = plugin.defineWindow((ctx) => {
             void ingestDigest();
             void ingestWeeklies();
             void ingestDailies();
-            void ensureDigestAutomation(session);
-            void ensureWeeklyAutomation(session);
+            void ensureDigestAutomation();
+            void ensureWeeklyAutomation();
             // 切会话后扫描数据可能已过期（尤其跨 server），TTL 外补一次
             if (!lastScan || Date.now() - lastScan.at > SCAN_TTL_MS) void scan();
             if (!pinned.Get() || !session?.id) return;
