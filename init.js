@@ -12,7 +12,7 @@ const STATUS_BG = {
     blocked: "status-danger-bg",
     done: "status-success-bg",
 };
-const version = "0.27.1";
+const version = "0.27.2";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -1686,25 +1686,25 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     function progressBar(segments) {
-        return ui.row({ align: "center", gap: 2, w: "full", h: 8, radius: 4, clip: true }, segments);
+        return ui.row({ align: "center", gap: 2, w: "full", h: 10, radius: 5, clip: true }, segments);
     }
 
     function progressCard(doneCount, openCount, doneToday, grow) {
         const total = doneCount + openCount;
         const pct = total ? Math.round((doneCount / total) * 100) : 0;
         const segments = [];
-        if (doneCount) segments.push(ui.col({ grow: doneCount, h: 8, fill: "status-success", shrink: false }));
-        if (openCount) segments.push(ui.col({ grow: openCount, h: 8, fill: "accent", shrink: false }));
-        if (!segments.length) segments.push(ui.col({ grow: 1, h: 8, fill: "border-weak" }));
+        if (doneCount) segments.push(ui.col({ grow: doneCount, h: 10, fill: "status-success", shrink: false }));
+        if (openCount) segments.push(ui.col({ grow: openCount, h: 10, fill: "accent", shrink: false }));
+        if (!segments.length) segments.push(ui.col({ grow: 1, h: 10, fill: "border-weak" }));
         const activeN = state().items.filter((t) => isOpen(t) && statusOf(t) === "active").length;
         const reviewN = state().items.filter((t) => isOpen(t) && statusOf(t) === "review").length;
         return ui.col({
             key: "card-progress", fill: "surface-1", radius: 10,
-            border: "border-weak", borderWidth: 1, pad: 14, gap: 8, shrink: false,
+            border: "border-weak", borderWidth: 1, pad: 14, gap: 10, shrink: false,
             ...(grow ? { grow: 1, minW: 0 } : { w: "full" }),
         }, [
-            ui.row({ align: "center", gap: 8, w: "full", h: 24 }, [
-                bar("status-success", 12),
+            ui.row({ align: "center", gap: 8, w: "full", h: 26 }, [
+                bar("status-success", 14),
                 ui.text("完成进度", { size: 13, weight: "medium", grow: 1, minW: 0 }),
                 ui.text(`${doneCount} / ${total}`, { size: 10, color: "text-weaker", tabular: true, shrink: false }),
             ]),
@@ -1725,25 +1725,28 @@ module.exports = plugin.defineWindow((ctx) => {
         const counts = STATUSES.map((status) => ({ status, n: allItems.filter((todo) => statusOf(todo) === status).length }));
         const segments = [];
         for (const { status, n } of counts) {
-            if (n) segments.push(ui.col({ grow: n, h: 8, fill: STATUS_COLOR[status], shrink: false }));
+            if (n) segments.push(ui.col({ grow: n, h: 10, fill: STATUS_COLOR[status], shrink: false }));
         }
-        if (!segments.length) segments.push(ui.col({ grow: 1, h: 8, fill: "border-weak" }));
+        if (!segments.length) segments.push(ui.col({ grow: 1, h: 10, fill: "border-weak" }));
         const total = allItems.length;
         return ui.col({
             key: "card-status", fill: "surface-1", radius: 10,
-            border: "border-weak", borderWidth: 1, pad: 14, gap: 8, shrink: false,
+            border: "border-weak", borderWidth: 1, pad: 14, gap: 10, shrink: false,
             ...(grow ? { grow: 1, minW: 0 } : { w: "full" }),
         }, [
-            ui.row({ align: "center", gap: 6, w: "full", h: 20 }, [
-                bar("accent", 12),
+            ui.row({ align: "center", gap: 8, w: "full", h: 26 }, [
+                bar("accent", 14),
                 ui.text("状态分布", { size: 13, weight: "medium", grow: 1, minW: 0 }),
-                ui.text(`共 ${total}`, { size: 10, color: "text-weaker", tabular: true, shrink: false }),
+                ui.text(`共 ${total}`, { size: 11, color: "text-weaker", tabular: true, shrink: false }),
             ]),
             progressBar(segments),
-            ui.row({ align: "center", gap: 12, w: "full", wrap: true }, counts.map(({ status, n }) =>
-                ui.row({ key: `legend-${status}`, align: "center", gap: 4, shrink: false }, [
-                    ui.col({ w: 6, h: 6, fill: STATUS_COLOR[status], radius: 3, shrink: false }),
-                    ui.text(`${STATUS_LABEL[status]} ${n}`, { size: 11, color: n ? "text-base" : "text-weaker", tabular: true }),
+            ui.row({ align: "center", gap: 14, w: "full", wrap: true }, counts.map(({ status, n }) =>
+                ui.row({
+                    key: `legend-${status}`, align: "center", gap: 6, pad: 3, radius: 5,
+                    fill: n ? STATUS_BG[status] || "surface-2" : "surface-2", shrink: false,
+                }, [
+                    ui.col({ w: 7, h: 7, fill: STATUS_COLOR[status], radius: 3, shrink: false }),
+                    ui.text(`${STATUS_LABEL[status]} ${n}`, { size: 12, color: n ? "text-base" : "text-weaker", tabular: true }),
                 ]))),
         ]);
     }
@@ -1772,7 +1775,7 @@ module.exports = plugin.defineWindow((ctx) => {
         const weekTotal = days.reduce((sum, day) => sum + day.done, 0);
         return ui.col({
             key: "card-week", fill: "surface-1", radius: 10,
-            border: "border-weak", borderWidth: 1, pad: 14, gap: 8, shrink: false,
+            border: "border-weak", borderWidth: 1, pad: 14, gap: 10, shrink: false,
             ...(grow ? { grow: 1, minW: 0 } : { w: "full" }),
         }, [
             ui.row({ align: "center", gap: 6, w: "full", h: 20 }, [
@@ -1780,7 +1783,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 ui.text("近 7 日完成", { size: 13, weight: "medium", grow: 1, minW: 0 }),
                 ui.text(`共 ${weekTotal} 项`, { size: 10, color: "text-weaker", tabular: true, shrink: false }),
             ]),
-            ui.row({ key: "week-bars", align: "end", gap: 6, w: "full", h: 56 }, bars),
+            ui.row({ key: "week-bars", align: "end", gap: 6, w: "full", h: 62 }, bars),
         ]);
     }
 
