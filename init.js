@@ -12,7 +12,7 @@ const STATUS_BG = {
     blocked: "status-danger-bg",
     done: "status-success-bg",
 };
-const version = "0.27.4";
+const version = "0.27.5";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -61,6 +61,14 @@ module.exports = plugin.defineWindow((ctx) => {
     const clearedToggled = ctx.CreateSignal();
     const expandedDone = new Set();
     const doneToggled = ctx.CreateSignal();
+    // 分区折叠：清单整体与每个分组标题均可点击展开/收起
+    const collapsedSections = new Set();
+    const collapsedChanged = ctx.CreateSignal();
+    function toggleCollapsed(key) {
+        if (collapsedSections.has(key)) collapsedSections.delete(key);
+        else collapsedSections.add(key);
+        collapsedChanged.Fire();
+    }
 
     function state() {
         const value = todos.Get();
@@ -1591,11 +1599,21 @@ module.exports = plugin.defineWindow((ctx) => {
         const lead = group.kind === "status"
             ? STATUS_COLOR[group.status]
             : group.openCount ? "accent" : "status-success";
+        const foldKey = `grp:${group.kind}:${group.key}`;
+        const folded = collapsedSections.has(foldKey);
+        const toggle = () => toggleCollapsed(foldKey);
         const nodes = [
             ui.row({ key: `grp-${group.key}`, align: "center", gap: 8, w: "full", h: 32, pad: 10, radius: 8,
                 fill: "surface-1", border: "border-weak", borderWidth: 1, shrink: false }, [
                 bar(lead, 14),
-                ui.text(group.title, { size: 13, weight: "medium", grow: 1, minW: 0, truncate: true }),
+                ui.text(folded ? "▸" : "▾", {
+                    size: 10, color: "text-weaker", shrink: false,
+                    cursor: "pointer", onPress: toggle, help: folded ? "展开该分组" : "收起该分组",
+                }),
+                ui.text(group.title, {
+                    size: 13, weight: "medium", grow: 1, minW: 0, truncate: true,
+                    cursor: "pointer", onPress: toggle, help: folded ? "展开该分组" : "收起该分组",
+                }),
                 ...(group.sub ? [ui.text(group.sub, { size: 10, color: "text-weaker", shrink: false })] : []),
                 ui.text(`${group.openCount} 待验收`, {
                     size: 10, color: group.openCount ? "accent" : "text-weaker",
@@ -1618,9 +1636,9 @@ module.exports = plugin.defineWindow((ctx) => {
                     }),
                 ] : []),
             ]),
-            ...groupOpen.map((todo) => todoCard(todo, true)),
+            ...(folded ? [] : groupOpen.map((todo) => todoCard(todo, true))),
         ];
-        if (group.doneCount) {
+        if (!folded && group.doneCount) {
             const expanded = expandedDone.has(group.key);
             nodes.push(ui.row({
                 key: `done-toggle-${group.key}`, align: "center", gap: 8, w: "full", h: 24, shrink: false,
@@ -2280,7 +2298,7 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     function render(view, props) {
-        return view.Memo("butler", `${todos.Version()}:${scanChanged.Version()}:${pinned.Version()}:${groupMode.Version()}:${clearedToggled.Version()}:${doneToggled.Version()}:${digestAt.Version()}:${butlerSession.Version()}:${exempt.Version()}:${modelPref.Version()}:${weeklies.Version()}:${dailies.Version()}`, () => {
+        return view.Memo("butler", `${todos.Version()}:${scanChanged.Version()}:${pinned.Version()}:${groupMode.Version()}:${clearedToggled.Version()}:${doneToggled.Version()}:${collapsedChanged.Version()}:${digestAt.Version()}:${butlerSession.Version()}:${exempt.Version()}:${modelPref.Version()}:${weeklies.Version()}:${dailies.Version()}`, () => {
             const width = props.width || 460;
             const wide = width >= 700;
             const items = state().items;
@@ -2403,7 +2421,16 @@ module.exports = plugin.defineWindow((ctx) => {
                 ui.row({ key: "todo-header", align: "center", gap: 8, w: "full", h: 32, pad: 10, radius: 8,
                     fill: "surface-1", border: "border-weak", borderWidth: 1, shrink: false }, [
                     bar("accent", 14),
-                    ui.text("待验收清单", { size: 13, weight: "medium", shrink: false }),
+                    ui.text(collapsedSections.has("__all__") ? "▸" : "▾", {
+                        size: 10, color: "text-weaker", shrink: false, cursor: "pointer",
+                        onPress: () => toggleCollapsed("__all__"),
+                        help: collapsedSections.has("__all__") ? "展开待验收清单" : "收起待验收清单",
+                    }),
+                    ui.text("待验收清单", {
+                        size: 13, weight: "medium", shrink: false, cursor: "pointer",
+                        onPress: () => toggleCollapsed("__all__"),
+                        help: collapsedSections.has("__all__") ? "展开待验收清单" : "收起待验收清单",
+                    }),
                     ui.text(String(open.length), {
                         size: 11, color: "accent", pad: 3, fill: "accent-subtle",
                         radius: 5, tabular: true, shrink: false,
@@ -2425,7 +2452,7 @@ module.exports = plugin.defineWindow((ctx) => {
                         onPress: () => groupMode.Set(mode === "project" ? "status" : mode === "status" ? "session" : "project"),
                     }),
                 ]),
-                ...todoBody,
+                ...(collapsedSections.has("__all__") ? [] : todoBody),
             ]);
 
             const doneNode = doneCard(done, doneItems.length);
