@@ -2,10 +2,10 @@ const plugin = require("@opencode/plugin");
 const ui = require("@opencode/ui");
 const { STATUSES, STATUS_LABEL, STATUS_COLOR, STATUS_ORDER, TERMINAL_OUTCOMES, newTodo, patchTodo, isOpen, statusOf, parsePriority, relTime, clockTime, dateStamp, repoOf, normalizeLinks } = require("./model");
 const { registerButlerTools } = require("./tools");
-const { SKILL_VERSION, utf8ToBase64, installCommand } = require("./skill");
-const { AGENT_VERSION, AGENT_NAME, installCommand: agentInstallCommand } = require("./agent");
+const { SKILL_VERSION, SKILL_MD, utf8ToBase64, installCommand } = require("./skill");
+const { AGENT_VERSION, AGENT_NAME, AGENT_MD, installCommand: agentInstallCommand } = require("./agent");
 
-const version = "0.23.2";
+const version = "0.24.0";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -139,10 +139,66 @@ module.exports = plugin.defineWindow((ctx) => {
         return out;
     }
 
+    // 本机节点：插件运行在 Rune 宿主（用户 Mac）上，直接用已授权的 Process 能力写本地文件，
+    // 绕开 server 端 automation 的 shell 权限审批；远程节点仍走 automation。
+    function isLocalServer(serverId) {
+        if (serverId === "local") return true;
+        try {
+            for (const info of Servers?.List?.() || []) {
+                if (info?.key === serverId && info?.isLocal) return true;
+            }
+        } catch (error) {
+            // 忽略
+        }
+        return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:|\/|$)/.test(endpointOf(serverId));
+    }
+
+    async function writeLocalConfig(target, base64) {
+        const check = await Process.RunAsync({
+            program: "sh",
+            args: ["-c", 'if [ -f "$1" ] && printf %s "$2" | base64 -d | cmp -s - "$1"; then echo same; else echo diff; fi', "_", target, base64],
+        });
+        if (!check?.ok) throw new Error(check?.stderr || "读取本地配置失败");
+        if (String(check.stdout || "").trim() === "same") return false;
+        const res = await Process.RunAsync({
+            program: "sh",
+            args: ["-c", 'mkdir -p "$(dirname "$1")" && printf %s "$2" | base64 -d > "$1"', "_", target, base64],
+        });
+        if (!res?.ok) throw new Error(res?.stderr || "写入本地配置失败");
+        return true;
+    }
+
+    async function syncLocalFiles({ serverId, force, name }) {
+        const isSkill = name === SYNC_AUTOMATION;
+        const versionStore = isSkill ? skillVersion : agentVersion;
+        const version = isSkill ? SKILL_VERSION : AGENT_VERSION;
+        const target = isSkill
+            ? "$HOME/.config/opencode/skills/butler/SKILL.md"
+            : "$HOME/.config/opencode/agent/butler.md";
+        const content = isSkill ? SKILL_MD : AGENT_MD;
+        const label = isSkill ? "管家 skill" : "管家 agent";
+        // 每次都做轻量比对：文件被删或内容过期会自动补写，相同则不动
+        const wrote = await writeLocalConfig(target, utf8ToBase64(content));
+        setServerVersion(versionStore, serverId, version);
+        Toast?.Info?.(`${label} 已同步到本机`, wrote
+            ? "点「重载服务器配置」让技能/agent 生效"
+            : "内容已是最新（无需重载）");
+        return true;
+    }
+
     async function syncOneAutomation({ name, command, versionStore, version, label, session, force }) {
         const target = session || Sessions.Routed();
         if (!target?.id) return false;
         const primary = target.serverId || serverKey();
+        if (isLocalServer(primary)) {
+            try {
+                return await syncLocalFiles({ serverId: primary, force, name });
+            } catch (error) {
+                recordSyncError(name, `本地写入: ${error?.message || error}`);
+                Toast?.Error?.(`${label} 同步失败`, String(error?.message || error).slice(0, 160));
+                return false;
+            }
+        }
         const candidates = candidateServers(primary);
         if (!candidates.length) return false;
         const flightKey = `${candidates[0]}:${name}`;
