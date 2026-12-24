@@ -90,6 +90,7 @@ butler spawn --match "<关键词>" --type <类型> --title "<标题>" --brief <�
 
 ## 更新日志
 
+- **v0.22.1**：修复 `butler_sessions` 未 await 异步 `listSessions` 导致的 TypeError
 - **v0.22.0**：会话索引与续接——新增 MCP `butler_sessions`；CLI `butler sessions` 与 `butler spawn --match`（按关键词/目录匹配已有会话并续接，避免重复新建）；skill 3.12.0 与 butler agent 1.1.0 写死「派活前先查历史会话」
 - **v0.21.0**：修复 automation 跨 server 错位（绑定会话不属于执行 server 时 server 会新建会话）——注册前校验会话同 server，并清理其它 server 上的同名巡检/周报任务
 - **v0.20.6**：「其它内容」与附件路径输入框改为原生单行，滚动区去掉子 Memo（输入框全部处于非 memo 区域）

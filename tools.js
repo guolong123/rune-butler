@@ -131,7 +131,7 @@ function registerButlerTools(ctx, deps) {
 
         if (name === "sessions") {
             if (!listSessions) return { sessions: [], error: "not available" };
-            const found = listSessions({ query: args.query || "", directory: args.directory || "", limit: args.limit || 20 });
+            const found = await listSessions({ query: args.query || "", directory: args.directory || "", limit: args.limit || 20 });
             const bySession = new Map();
             for (const todo of items) {
                 if (!todo.session?.id) continue;
