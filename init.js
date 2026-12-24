@@ -12,7 +12,7 @@ const STATUS_BG = {
     blocked: "status-danger-bg",
     done: "status-success-bg",
 };
-const version = "0.27.7";
+const version = "0.27.8";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -1626,10 +1626,12 @@ module.exports = plugin.defineWindow((ctx) => {
                     }),
                 ] : []),
             ]),
-            ...(folded ? [] : groupOpen.map((todo) => todoCard(todo, true))),
-            // 「已完成」分组直接由分组头展开/收起，不再额外显示一行「N 已完成 展开」
-            ...(!folded && group.kind === "status" && group.status === "done"
-                ? groupDone.map((todo) => todoCard(todo, true)) : []),
+            ...(folded ? [] : [
+                ...groupOpen.map((todo) => todoCard(todo, true)),
+                // 无待验收的分组（「已清空」区 /「已完成」状态组）由分组头展开最近 5 条已完成卡片
+                ...(group.openCount === 0 || (group.kind === "status" && group.status === "done")
+                    ? groupDone.map((todo) => todoCard(todo, true)) : []),
+            ]),
         ];
         return nodes;
     }
