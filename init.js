@@ -4,6 +4,7 @@ const { STATUSES, STATUS_LABEL, STATUS_COLOR, STATUS_ORDER, TERMINAL_OUTCOMES, n
 const { registerButlerTools } = require("./tools");
 const { SKILL_VERSION, SKILL_MD, utf8ToBase64, installCommand } = require("./skill");
 const { AGENT_VERSION, AGENT_NAME, AGENT_MD, installCommand: agentInstallCommand } = require("./agent");
+const { createHtmlDocument } = require("./html-ui");
 
 const STATUS_BG = {
     planned: "surface-2",
@@ -12,7 +13,7 @@ const STATUS_BG = {
     blocked: "status-danger-bg",
     done: "status-success-bg",
 };
-const version = "0.27.0";
+const version = "0.28.3";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -32,6 +33,8 @@ module.exports = plugin.defineWindow((ctx) => {
     const skillVersion = Store.Value("butler-skill-version", "");
     const agentVersion = Store.Value("butler-agent-version", "");
     const groupMode = Store.Value("butler-group-v2", "project");
+    // 看板渲染模式：native = v0.27.0 原生 UI（默认），html = 原型对齐的隔离 HTML 页面
+    const uiMode = Store.Value("butler-ui-mode", "native");
     const watchExec = Store.Value("butler-watch-exec", true);
     const digestAuto = Store.Value("butler-digest-auto", true);
     const digestAt = Store.Value("butler-digest-at", 0);
@@ -1251,7 +1254,10 @@ module.exports = plugin.defineWindow((ctx) => {
         }
         const currentButler = activeButler();
         if (!currentButler || currentButler.id !== routed.id) {
-            Toast?.Error?.("该会话未在 Rune 中打开", "请先在 Rune 打开此会话再设为管家，否则但书 MCP 写工具不可用");
+            Toast?.Error?.(
+                "该会话未在 Rune 中打开",
+                `当前打开的管家：${currentButler?.id || "无"}；待设为管家：${routed.id}。请保持该会话标签页在 Rune 中打开`,
+            );
             return;
         }
         const link = { id: routed.id, server: routed.serverId || serverKey() };
@@ -1277,8 +1283,8 @@ module.exports = plugin.defineWindow((ctx) => {
         }
     }
 
-    function addTodo() {
-        const raw = (entry.Text() || "").trim();
+    function addTodo(titleOverride) {
+        const raw = (titleOverride || entry.Text() || "").trim();
         if (!raw) return;
         let title = raw;
         let priority;
@@ -2271,7 +2277,299 @@ module.exports = plugin.defineWindow((ctx) => {
         ]);
     }
 
+
+    // ---- HTML 原型看板（Embeds + ui.embed）----
+    let htmlEmbedId = null;
+    let htmlEmbedCreating = false;
+    let htmlEmbedError = "";
+    let htmlPollTimer = null;
+    let htmlDraining = false;
+    const htmlReady = ctx.CreateSignal();
+    const htmlAckUpdated = new Map();
+
+    function htmlTodo(todo, sessionTitle) {
+        const status = statusOf(todo);
+        return {
+            id: todo.id,
+            title: todo.title,
+            detail: todo.detail || "",
+            status,
+            statusLabel: STATUS_LABEL[status] || status,
+            open: isOpen(todo),
+            project: projectOf(todo),
+            sessionTitle: sessionTitle || "",
+            replies: todo.replies?.length || 0,
+            links: todo.links?.length || 0,
+            attachments: todo.attachments?.length || 0,
+            pendingForm: Boolean(todo.form && !todo.form.answer?.at),
+            rel: relTime(todo.updatedAt),
+        };
+    }
+
+    function buildHtmlState() {
+        const items = state().items;
+        const open = items.filter(isOpen).sort(byStatus);
+        const doneItems = items.filter((todo) => !isOpen(todo))
+            .sort((a, b) => (b.doneAt ?? 0) - (a.doneAt ?? 0));
+        const done = doneItems.slice(0, MAX_DONE);
+        const scan = lastScan;
+        const countOf = (status) => open.filter((todo) => statusOf(todo) === status).length;
+        const attentionCount = scan?.attention?.length ?? 0;
+        const now = new Date();
+        const weekNames = ["日", "一", "二", "三", "四", "五", "六"];
+        const dateText = `${now.getMonth() + 1}月${now.getDate()}日 周${weekNames[now.getDay()]}`;
+        const total = doneItems.length + open.length;
+        const pct = total ? Math.round((doneItems.length / total) * 100) : 0;
+        const addedToday = items.filter((todo) => new Date(todo.createdAt ?? 0).toDateString() === now.toDateString()).length;
+        const doneToday = doneItems.filter((todo) => todo.doneAt && new Date(todo.doneAt).toDateString() === now.toDateString()).length;
+        const mode = groupMode.Get();
+        const modeLabel = mode === "project" ? "按项目" : mode === "status" ? "按状态" : "按会话";
+
+        const seg = (color, n) => `<span style="background:var(${color});flex:${n}"></span>`;
+        const segColor = { planned: "--planned", active: "--info", review: "--warn", blocked: "--danger", done: "--success" };
+        let progressSegments = "";
+        if (doneItems.length) progressSegments += seg("--success", doneItems.length);
+        if (open.length) progressSegments += seg("--accent", open.length);
+        if (!progressSegments) progressSegments = `<span style="background:var(--line);flex:1"></span>`;
+        let statusSegments = "";
+        for (const status of STATUSES) {
+            const n = items.filter((todo) => statusOf(todo) === status).length;
+            if (n) statusSegments += seg(segColor[status], n);
+        }
+        if (!statusSegments) statusSegments = `<span style="background:var(--line);flex:1"></span>`;
+        const legend = STATUSES.map((status) => {
+            const n = items.filter((todo) => statusOf(todo) === status).length;
+            return `<span class="legend-item"><span class="dot" style="background:var(${segColor[status]})"></span>${STATUS_LABEL[status]} ${n}</span>`;
+        }).join("");
+
+        const base = new Date();
+        base.setHours(0, 0, 0, 0);
+        const days = [];
+        for (let i = 6; i >= 0; i--) {
+            const start = base.getTime() - i * 86400000;
+            const end = start + 86400000;
+            const n = items.filter((todo) => todo.doneAt && todo.doneAt >= start && todo.doneAt < end).length;
+            days.push({ label: weekNames[new Date(start).getDay()], done: n });
+        }
+        const max = Math.max(1, ...days.map((d) => d.done));
+        const weekTotal = days.reduce((sum, d) => sum + d.done, 0);
+        const weekBars = days.map((d, i) => `<div class="week-day">`
+            + `<span class="n">${d.done || ""}</span>`
+            + `<span class="col" style="height:${Math.max(3, Math.round((d.done / max) * 42))}px;background:${!d.done ? "var(--line)" : i === days.length - 1 ? "var(--success)" : "var(--success-soft)"}"></span>`
+            + `<span class="lbl">${d.label}</span></div>`).join("");
+
+        const statusChips = STATUSES.filter((status) => status !== "done")
+            .map((status) => {
+                const n = countOf(status);
+                const color = n ? `var(${segColor[status]})` : "var(--ink-3)";
+                const bg = n ? `var(${segColor[status]}-soft)` : "var(--planned-soft)";
+                return `<span class="chip" style="background:${bg};color:${color}">${STATUS_LABEL[status]} ${n}</span>`;
+            }).join("");
+
+        const groupsRaw = mode === "status" ? statusGroups(items) : mode === "session" ? sessionGroups(items) : projectGroups(items);
+        const toGroup = (group) => ({
+            key: group.key,
+            kind: group.kind,
+            status: group.status,
+            title: group.title,
+            sub: group.sub || "",
+            openCount: group.openCount,
+            doneCount: group.doneCount,
+            expanded: expandedDone.has(group.key),
+            open: group.items.filter(isOpen).sort(byStatus).map((t) => htmlTodo(t, group.link ? sessionLabel(group.link)?.title : "")),
+            done: group.items.filter((t) => !isOpen(t))
+                .sort((a, b) => (b.doneAt ?? 0) - (a.doneAt ?? 0)).slice(0, 5)
+                .map((t) => htmlTodo(t, group.link ? sessionLabel(group.link)?.title : "")),
+        });
+        const cleared = groupsRaw.filter((g) => g.openCount === 0);
+        const groups = (mode === "status" ? groupsRaw : groupsRaw.filter((g) => g.openCount > 0)).map(toGroup);
+        const clearedGroups = cleared.map(toGroup);
+
+        htmlAckUpdated.clear();
+        const scanRows = [];
+        if (scan?.error) scanRows.push(`<div class="note" style="color:var(--danger)">扫描失败：${escHtml(scan.error)}</div>`);
+        else if (!scan?.running?.length && !scan?.attention?.length) scanRows.push(`<div class="note" style="color:var(--success)">所有会话状态正常</div>`);
+        for (const item of scan?.running ?? []) {
+            const info = Sessions.Get(item.id, scan?.server) || Sessions.List({ server: "*" }).find((x) => x.id === item.id);
+            scanRows.push(`<div class="scan-row"><span style="color:var(--info)">▶</span><span class="title">${escHtml(info?.title || item.title || item.id)}</span>`
+                + `<span class="note">${escHtml(item.directory ? repoOf(item.directory) : "")}</span>`
+                + `<span class="note">${escHtml(relTime(item.updated))}</span>`
+                + `<button class="btn sm" data-act="openSession" data-id="${escHtml(item.id)}">打开</button></div>`);
+        }
+        for (const item of scan?.attention ?? []) {
+            htmlAckUpdated.set(item.id, item.updated);
+            const info = Sessions.Get(item.id, scan?.server) || Sessions.List({ server: "*" }).find((x) => x.id === item.id);
+            const failed = item.outcome === "failed";
+            scanRows.push(`<div class="scan-row ${failed ? "danger" : "warn"}">`
+                + `<span style="color:${failed ? "var(--danger)" : "var(--warn)"}">${failed ? "✗" : item.outcome === "unknown" ? "?" : "⚠"}</span>`
+                + `<span class="title">${escHtml(info?.title || item.title || "会话已中断")}</span>`
+                + `<span class="note">${escHtml(item.directory ? repoOf(item.directory) : "")}</span>`
+                + `<span class="note">${escHtml(relTime(item.updated))}</span>`
+                + `<button class="btn sm" data-act="openSession" data-id="${escHtml(item.id)}">打开</button>`
+                + `<button class="btn sm" data-act="ackSession" data-id="${escHtml(item.id)}">忽略</button></div>`);
+        }
+        const scanCount = scan ? String((scan.running?.length ?? 0) + (scan.attention?.length ?? 0)) : "";
+        const scanHint = scan ? `扫描于 ${clockTime(scan.at)} · ${relTime(scan.at)}` : "尚未扫描";
+
+        const reports = reportEntries().slice(0, 5);
+        const reportRows = reports.length ? reports.map((report) => `<div class="report-row" data-act="reportDetail" data-id="${escHtml(report.id)}" data-kind="${escHtml(report.kind)}">`
+            + `<span class="report-tag">${report.kind === "daily" ? "日" : "周"}</span>`
+            + `<span class="title">${escHtml(report.title)}</span><span class="note">${escHtml(relTime(report.generatedAt))}</span></div>`).join("")
+            : `<div class="note">暂无日报或周报</div>`;
+
+        const doneRows = done.map((todo) => `<div class="done-row">`
+            + `<span class="check">✓</span><span class="title" data-act="detail" data-id="${escHtml(todo.id)}">${escHtml(todo.title)}</span>`
+            + `<span class="note">${escHtml(relTime(todo.doneAt))}</span>`
+            + `<button class="btn sm" data-act="restore" data-id="${escHtml(todo.id)}">恢复</button>`
+            + `<button class="btn sm" data-act="remove" data-id="${escHtml(todo.id)}">×</button></div>`).join("");
+
+        const routed = Sessions.Routed();
+        const butlerId = butlerSession.Get()?.id;
+        const footer = `v${version} · 数据保存在本地 Rune${digestAt.Get() ? ` · 巡检 ${dateStamp(digestAt.Get())}` : ""}`;
+        return {
+            dateText,
+            butlerActive: Boolean(butlerId && butlerId === routed?.id),
+            pinned: Boolean(pinned.Get()),
+            currentExempt: isExempt(routed?.id),
+            modeLabel,
+            showCleared,
+            clearedCount: cleared.length,
+            stats: {
+                open: open.length, active: countOf("active"), review: countOf("review"),
+                attention: attentionCount, addedToday, doneToday, doneCount: doneItems.length, total,
+            },
+            progressPct: pct, progressSegments, statusSegments, legend, weekBars, weekTotal, statusChips,
+            groups, clearedGroups, scanRows, scanCount, scanHint, reportRows, doneRows,
+            doneLabel: doneItems.length ? `${done.length}/${doneItems.length}` : String(done.length),
+            footer,
+        };
+    }
+
+    function escHtml(value) {
+        return String(value == null ? "" : value).replace(/[&<>"']/g, (c) => ({
+            "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+        })[c]);
+    }
+
+    function pushHtmlState() {
+        if (!htmlEmbedId) return;
+        try {
+            ctx.services.Embeds.PostMessage(htmlEmbedId, { __butlerState: buildHtmlState() });
+        } catch (error) {
+            htmlEmbedError = String(error?.message || error);
+        }
+    }
+
+    function handleHtmlEvent(ev) {
+        if (!ev || !ev.type) return;
+        switch (ev.type) {
+            case "add": addTodo(ev.title); break;
+            case "confirmDone":
+            case "restore": toggleDone(ev.id); break;
+            case "remove": removeTodo(ev.id); break;
+            case "detail": Dialog.Open("todo-detail", { todoId: ev.id }); break;
+            case "groupMode": groupMode.Set(groupMode.Get() === "project" ? "status" : groupMode.Get() === "status" ? "session" : "project"); break;
+            case "toggleGroupDone": toggleGroupDone(ev.id); break;
+            case "toggleCleared": toggleCleared(); break;
+            case "refresh": void scan(); break;
+            case "settings": Dialog.Open("settings"); break;
+            case "setButler": setButlerSession(); break;
+            case "togglePin": pinned.Set(!pinned.Get()); break;
+            case "toggleExempt": toggleExempt(Sessions.Routed()?.id); break;
+            case "reports": Dialog.Open("reports"); break;
+            case "reportDetail": Dialog.Open("report-detail", { kind: ev.kind, id: ev.id }); break;
+            case "daily": void requestDailyReport(); break;
+            case "weekly": void requestWeeklyReport(); break;
+            case "doneHistory": Dialog.Open("done-history"); break;
+            case "clearDone": clearDone(); break;
+            case "ackSession": ackSession({ id: ev.id, updated: htmlAckUpdated.get(ev.id) ?? Date.now() }); break;
+            case "openSession": openSession({ id: ev.id, server: lastScan?.server }); break;
+        }
+    }
+
+    function pollHtmlEvents() {
+        if (htmlDraining || !htmlEmbedId || uiMode.Get() !== "html") return;
+        htmlDraining = true;
+        void ctx.services.Embeds.EvalAsync(htmlEmbedId, "window.__butlerDrain ? window.__butlerDrain() : []")
+            .then((events) => {
+                if (!Array.isArray(events) || !events.length) return;
+                for (const ev of events) {
+                    try {
+                        handleHtmlEvent(ev);
+                    } catch (error) {
+                        Toast?.Error?.("看板操作失败", `${ev.type}: ${String(error?.message || error).slice(0, 160)}`);
+                    }
+                }
+                // 不依赖 Store.Changed，事件处理后立即同步最新状态给 HTML 页面
+                pushHtmlState();
+            })
+            .catch(() => {})
+            .finally(() => { htmlDraining = false; });
+    }
+
+    function bindHtmlSync() {
+        for (const box of [todos, pinned, groupMode, digestAt, butlerSession, exempt, modelPref, weeklies, dailies, acks]) {
+            box.Changed.Connect(() => pushHtmlState());
+        }
+        for (const sig of [scanChanged, clearedToggled, doneToggled]) {
+            sig.Connect(() => pushHtmlState());
+        }
+    }
+
+    function ensureHtmlEmbed() {
+        if (htmlEmbedId || htmlEmbedCreating) return;
+        let Embeds;
+        try {
+            Embeds = ctx.services.Embeds;
+        } catch (error) {
+            htmlEmbedError = `Embeds 能力不可用：${String(error?.message || error)}（可在 Rune 授权 embeds 能力，或切回原生看板）`;
+            htmlReady.Fire();
+            return;
+        }
+        if (!Embeds?.Available?.()) {
+            htmlEmbedError = "当前 Rune 版本不支持 Embeds 原生页面，请切回原生看板";
+            htmlReady.Fire();
+            return;
+        }
+        htmlEmbedCreating = true;
+        const doc = createHtmlDocument(buildHtmlState());
+        void Embeds.CreateAsync({ html: doc.html, css: doc.css, title: "管家 · 待验收工作台" })
+            .then((id) => {
+                htmlEmbedId = id;
+                htmlEmbedError = "";
+                bindHtmlSync();
+                if (!htmlPollTimer) htmlPollTimer = setInterval(pollHtmlEvents, 250);
+                htmlReady.Fire();
+            })
+            .catch((error) => {
+                htmlEmbedError = String(error?.message || error);
+                htmlReady.Fire();
+            })
+            .finally(() => { htmlEmbedCreating = false; });
+    }
+
     function render(view, props) {
+        if (uiMode.Get() === "html") {
+            return view.Memo("butler-html", `${uiMode.Version()}:${htmlReady.Version()}`, () => {
+                ensureHtmlEmbed();
+                if (htmlEmbedId) {
+                    pushHtmlState();
+                    return ui.embed({ embed: htmlEmbedId, w: "full", h: "full", label: "管家看板" });
+                }
+                return ui.col({ w: "full", h: "full", pad: 24, gap: 8, align: "center" }, [
+                    ui.text(htmlEmbedError ? "HTML 看板不可用" : "正在加载 HTML 看板…", { size: 13, weight: "medium", color: "text-weak" }),
+                    ui.text(htmlEmbedError || "首次创建隔离页面需要一点时间", { size: 11, color: "text-weaker", wrap: true }),
+                    ...(htmlEmbedError ? [ui.button({
+                        text: "切回原生看板", size: "small", variant: "primary",
+                        onPress: () => uiMode.Set("native"),
+                    })] : []),
+                ]);
+            });
+        }
+        return renderNative(view, props);
+    }
+
+    function renderNative(view, props) {
         return view.Memo("butler", `${todos.Version()}:${scanChanged.Version()}:${pinned.Version()}:${groupMode.Version()}:${clearedToggled.Version()}:${doneToggled.Version()}:${digestAt.Version()}:${butlerSession.Version()}:${exempt.Version()}:${modelPref.Version()}:${weeklies.Version()}:${dailies.Version()}`, () => {
             const width = props.width || 460;
             const wide = width >= 700;
@@ -2731,7 +3029,7 @@ module.exports = plugin.defineWindow((ctx) => {
         id: "settings",
         title: "管家设置",
         size: "normal",
-        render: (view) => view.Memo("butler-settings", `${modelPref.Version()}:${todos.Version()}:${exemptServers.Version()}:${autoReconcileOn.Version()}:${weeklyAuto.Version()}`, () => {
+        render: (view) => view.Memo("butler-settings", `${modelPref.Version()}:${todos.Version()}:${exemptServers.Version()}:${autoReconcileOn.Version()}:${weeklyAuto.Version()}:${uiMode.Version()}`, () => {
             let models = [];
             try {
                 models = Models?.List?.() || [];
@@ -2756,6 +3054,25 @@ module.exports = plugin.defineWindow((ctx) => {
                 })),
             ];
             return ui.col({ key: "settings-root", w: "full", gap: 10, pad: 16 }, [
+                ui.col({ key: "settings-ui-mode", w: "full", gap: 6, shrink: false }, [
+                    ui.text("看板渲染模式", { size: 12, weight: "medium" }),
+                    ui.text(
+                        "HTML 原型按设计稿用原生 HTML/CSS 渲染，体验更贴近原型；随时可切回原生看板（v0.27.0 样式），数据完全共用。",
+                        { size: 10, color: "text-weaker", wrap: true },
+                    ),
+                    ui.row({ align: "center", gap: 8, w: "full" }, [
+                        ui.button({
+                            text: uiMode.Get() === "native" ? "原生 ✓" : "原生（v0.27.0）",
+                            size: "small", variant: uiMode.Get() === "native" ? "primary" : "outline",
+                            onPress: () => uiMode.Set("native"),
+                        }),
+                        ui.button({
+                            text: uiMode.Get() === "html" ? "HTML 原型 ✓" : "HTML 原型",
+                            size: "small", variant: uiMode.Get() === "html" ? "primary" : "outline",
+                            onPress: () => uiMode.Set("html"),
+                        }),
+                    ]),
+                ]),
                 ui.text("派活默认模型", { size: 12, weight: "medium" }),
                 ui.text(
                     "butler spawn 新建会话时使用；续接已有会话继承原会话模型。选择后同步到服务器约需 1 分钟。",
