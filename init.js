@@ -12,7 +12,7 @@ const STATUS_BG = {
     blocked: "status-danger-bg",
     done: "status-success-bg",
 };
-const version = "0.27.0";
+const version = "0.27.1";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -1650,8 +1650,8 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     function sectionHeader(title, count, color) {
-        return ui.row({ key: `sec-${title}`, align: "center", gap: 8, w: "full", h: 24, shrink: false }, [
-            bar(color || "accent", 12),
+        return ui.row({ key: `sec-${title}`, align: "center", gap: 8, w: "full", h: 26, shrink: false }, [
+            bar(color || "accent", 14),
             ui.text(title, { size: 13, weight: "medium" }),
             ui.text(count === undefined ? "" : String(count), { size: 11, color: "text-weaker", tabular: true }),
         ]);
@@ -1932,8 +1932,8 @@ module.exports = plugin.defineWindow((ctx) => {
 
     function scanRow(item, mark, color, ackable, bg) {
         return ui.row({
-            key: `scan-${item.id}`, align: "center", gap: 8, w: "full", h: 32,
-            pad: 10, radius: 8, ...(bg ? { fill: bg } : {}),
+            key: `scan-${item.id}`, align: "center", gap: 8, w: "full", h: 34,
+            pad: 8, radius: 8, ...(bg ? { fill: bg } : {}),
         }, [
             ui.text(mark, { size: 11, color, shrink: false }),
             ui.text(item.title, { size: 12, grow: 1, minW: 0, truncate: true }),
@@ -1970,10 +1970,10 @@ module.exports = plugin.defineWindow((ctx) => {
         }
         return ui.col({
             key: "scan-card", w: "full", fill: "surface-1", radius: 10,
-            border: "border-weak", borderWidth: 1, pad: 14, gap: 7, shrink: false,
+            border: "border-weak", borderWidth: 1, pad: 14, gap: 8, shrink: false,
         }, [
             sectionHeader("会话动态", scan ? `${(scan.running?.length ?? 0) + (scan.attention?.length ?? 0)}` : "", "status-info"),
-            ui.text(scan ? `扫描于 ${clockTime(scan.at)} · ${relTime(scan.at)}` : "尚未扫描", { size: 10, color: "text-weaker" }),
+            ui.text(scan ? `扫描于 ${clockTime(scan.at)} · ${relTime(scan.at)}` : "尚未扫描", { size: 11, color: "text-weaker" }),
             ...rows,
         ]);
     }
@@ -1982,9 +1982,9 @@ module.exports = plugin.defineWindow((ctx) => {
         if (!doneItems.length) return null;
         return ui.col({
             key: "done-card", w: "full", fill: "surface-1", radius: 10,
-            border: "border-weak", borderWidth: 1, pad: 14, gap: 6, shrink: false,
+            border: "border-weak", borderWidth: 1, pad: 14, gap: 8, shrink: false,
         }, [
-            ui.row({ key: "done-header", align: "center", gap: 8, w: "full", h: 24 }, [
+            ui.row({ key: "done-header", align: "center", gap: 8, w: "full", h: 26 }, [
                 bar("status-success", 14),
                 ui.text("最近完成", { size: 13, weight: "medium" }),
                 ui.text(total ? `${doneItems.length}/${total}` : String(doneItems.length), { size: 11, color: "text-weaker", tabular: true }),
@@ -1992,7 +1992,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 ui.button({ text: "历史", size: "small", variant: "ghost", onPress: () => Dialog.Open("done-history") }),
                 ui.button({ text: "清除全部", size: "small", variant: "ghost", onPress: clearDone }),
             ]),
-            ...doneItems.map((todo) => ui.row({ key: `done-${todo.id}`, align: "center", gap: 6, w: "full", h: 28 }, [
+            ...doneItems.map((todo) => ui.row({ key: `done-${todo.id}`, align: "center", gap: 8, w: "full", h: 30 }, [
                 ui.text("✓", { size: 11, color: "status-success", shrink: false }),
                 ui.text(todo.title, { size: 12, color: "text-weak", grow: 1, minW: 0, truncate: true }),
                 ui.text(relTime(todo.doneAt), { size: 11, color: "text-weaker", tabular: true, shrink: false }),
@@ -2012,17 +2012,17 @@ module.exports = plugin.defineWindow((ctx) => {
         const list = reportEntries().slice(0, 5);
         return card("card-weeklies", "报告", [
             ...(list.length ? list.map((report) => ui.row({
-                key: `report-${report.kind}-${report.id}`, align: "center", gap: 8, w: "full", h: 28,
+                key: `report-${report.kind}-${report.id}`, align: "center", gap: 8, w: "full", h: 30,
                 cursor: "pointer", onPress: () => Dialog.Open("report-detail", { kind: report.kind, id: report.id }),
             }, [
                 ui.text(report.kind === "daily" ? "日" : "周", {
                     size: 10, color: "accent", weight: "semibold",
                     w: 22, h: 20, fill: "accent-subtle", radius: 5, align: "center", shrink: false,
                 }),
-                ui.text(report.title, { size: 11, grow: 1, minW: 0, truncate: true }),
-                ui.text(relTime(report.generatedAt), { size: 9, color: "text-weaker", tabular: true, shrink: false }),
+                ui.text(report.title, { size: 12, grow: 1, minW: 0, truncate: true }),
+                ui.text(relTime(report.generatedAt), { size: 10, color: "text-weaker", tabular: true, shrink: false }),
             ])) : [ui.text("暂无日报或周报", { size: 10, color: "text-weaker" })]),
-            ui.row({ align: "center", gap: 6, w: "full", shrink: false }, [
+            ui.row({ align: "center", gap: 8, w: "full", shrink: false }, [
                 ui.button({ text: "查看全部", size: "small", variant: "ghost", onPress: () => Dialog.Open("reports") }),
                 ui.col({ grow: 1 }),
                 ui.button({ text: "+ 日报", size: "small", variant: "ghost", help: "让管家现在生成昨天的日报", onPress: () => void requestDailyReport() }),
@@ -2421,14 +2421,14 @@ module.exports = plugin.defineWindow((ctx) => {
             ]);
 
             const doneNode = doneCard(done, doneItems.length);
-            const right = ui.col({ key: "butler-right", w: wide ? 300 : "full", shrink: false, gap: 12 }, [
+            const right = ui.col({ key: "butler-right", w: wide ? 320 : "full", shrink: false, gap: 14 }, [
                 scanCard(scan),
                 reportsCard(false),
                 ...(doneNode ? [doneNode] : []),
             ]);
 
             const main = wide
-                ? ui.row({ key: "butler-main", gap: 14, w: "full", align: "start" }, [left, right])
+                ? ui.row({ key: "butler-main", gap: 16, w: "full", align: "start" }, [left, right])
                 : ui.col({ key: "butler-main", gap: 12, w: "full" }, [left, right]);
 
             const footer = ui.row({ key: "butler-footer", justify: "end", w: "full", shrink: false }, [
