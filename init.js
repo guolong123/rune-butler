@@ -12,7 +12,7 @@ const STATUS_BG = {
     blocked: "status-danger-bg",
     done: "status-success-bg",
 };
-const version = "0.27.2";
+const version = "0.27.3";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -1731,15 +1731,19 @@ module.exports = plugin.defineWindow((ctx) => {
         const total = allItems.length;
         return ui.col({
             key: "card-status", fill: "surface-1", radius: 10,
-            border: "border-weak", borderWidth: 1, pad: 14, gap: 10, shrink: false,
+            border: "border-weak", borderWidth: 1, pad: 14, gap: 0, shrink: false,
             ...(grow ? { grow: 1, minW: 0 } : { w: "full" }),
         }, [
+            // 用弹性间距把标题 / 进度条 / 图例三行均匀撑开，避免空白堆在底部
+            ui.col({ grow: 0.5, minH: 6 }),
             ui.row({ align: "center", gap: 8, w: "full", h: 26 }, [
                 bar("accent", 14),
                 ui.text("状态分布", { size: 13, weight: "medium", grow: 1, minW: 0 }),
                 ui.text(`共 ${total}`, { size: 11, color: "text-weaker", tabular: true, shrink: false }),
             ]),
+            ui.col({ grow: 1, minH: 10 }),
             progressBar(segments),
+            ui.col({ grow: 1, minH: 10 }),
             ui.row({ align: "center", gap: 14, w: "full", wrap: true }, counts.map(({ status, n }) =>
                 ui.row({
                     key: `legend-${status}`, align: "center", gap: 6, pad: 3, radius: 5,
@@ -1748,6 +1752,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     ui.col({ w: 7, h: 7, fill: STATUS_COLOR[status], radius: 3, shrink: false }),
                     ui.text(`${STATUS_LABEL[status]} ${n}`, { size: 12, color: n ? "text-base" : "text-weaker", tabular: true }),
                 ]))),
+            ui.col({ grow: 0.5, minH: 6 }),
         ]);
     }
 
