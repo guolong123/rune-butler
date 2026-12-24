@@ -12,7 +12,7 @@ const STATUS_BG = {
     blocked: "status-danger-bg",
     done: "status-success-bg",
 };
-const version = "0.26.0";
+const version = "0.26.1";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -1667,7 +1667,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 ui.col({ w: 4, h: 28, fill: active ? color : "text-weaker", radius: 2, shrink: false }),
                 ui.col({ grow: 1, minW: 0, gap: 1 }, [
                     ui.text(label, { size: 11, color: "text-weak", truncate: true }),
-                    ui.text(String(value), { size: 22, weight: "semibold", tabular: true, color: active ? color : "text" }),
+                    ui.text(String(value), { size: 22, weight: "semibold", tabular: true, color: active ? color : "text-base" }),
                     ui.text(sub || " ", { size: 10, color: "text-weaker", truncate: true }),
                 ]),
                 ...(symbol ? [ui.col({
@@ -1708,7 +1708,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 ui.text("完成进度", { size: 12, weight: "medium", grow: 1, minW: 0 }),
                 ui.text(`${doneCount} / ${total}`, { size: 10, color: "text-weaker", tabular: true, shrink: false }),
             ]),
-            ui.row({ align: "baseline", gap: 6, w: "full" }, [
+            ui.row({ align: "center", gap: 6, w: "full" }, [
                 ui.text(`${pct}%`, { size: 22, weight: "semibold", tabular: true, color: "status-success" }),
                 ui.text("完成率", { size: 11, color: "text-weak", grow: 1, minW: 0 }),
                 ui.text(`剩余 ${openCount} 项`, { size: 10, color: "text-weaker", tabular: true, shrink: false }),
@@ -1743,7 +1743,7 @@ module.exports = plugin.defineWindow((ctx) => {
             ui.row({ align: "center", gap: 8, w: "full", wrap: true }, counts.map(({ status, n }) =>
                 ui.row({ key: `legend-${status}`, align: "center", gap: 4, shrink: false }, [
                     ui.col({ w: 6, h: 6, fill: STATUS_COLOR[status], radius: 3, shrink: false }),
-                    ui.text(`${STATUS_LABEL[status]} ${n}`, { size: 11, color: n ? "text" : "text-weaker", tabular: true }),
+                    ui.text(`${STATUS_LABEL[status]} ${n}`, { size: 11, color: n ? "text-base" : "text-weaker", tabular: true }),
                 ]))),
         ]);
     }
@@ -2524,7 +2524,7 @@ module.exports = plugin.defineWindow((ctx) => {
                             fill: "bg-weak", radius: 6, pad: 4,
                         }, [
                             ui.text(attachment.expiredAt ? "×" : "•", { size: 11, color: attachment.expiredAt ? "text-weaker" : "accent", shrink: false }),
-                            ui.text(attachment.name, { size: 11, grow: 1, minW: 0, truncate: true, color: attachment.expiredAt ? "text-weaker" : "text" }),
+                            ui.text(attachment.name, { size: 11, grow: 1, minW: 0, truncate: true, color: attachment.expiredAt ? "text-weaker" : "text-base" }),
                             ...(attachment.size ? [ui.text(formatBytes(attachment.size), { size: 10, color: "text-weaker", tabular: true, shrink: false })] : []),
                             ...(attachment.expiredAt
                                 ? [ui.text("已清理", { size: 10, color: "text-weaker", shrink: false })]
@@ -2820,7 +2820,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     ),
                     ...servers.map((server) => ui.row({ key: `exempt-srv-${server.key}`, align: "center", gap: 8, w: "full" }, [
                         ui.col({ grow: 1, minW: 0, gap: 1 }, [
-                            ui.text(server.name, { size: 11, color: "text", truncate: true }),
+                            ui.text(server.name, { size: 11, color: "text-base", truncate: true }),
                             ui.text(endpointOf(server.key), { size: 10, color: "text-weaker", truncate: true }),
                         ]),
                         ui.switch({
