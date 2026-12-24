@@ -5,7 +5,7 @@ const { registerButlerTools } = require("./tools");
 const { SKILL_VERSION, SKILL_MD, utf8ToBase64, installCommand } = require("./skill");
 const { AGENT_VERSION, AGENT_NAME, AGENT_MD, installCommand: agentInstallCommand } = require("./agent");
 
-const version = "0.24.5";
+const version = "0.25.0";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -1585,7 +1585,8 @@ module.exports = plugin.defineWindow((ctx) => {
             ? STATUS_COLOR[group.status]
             : group.openCount ? "accent" : "status-success";
         const nodes = [
-            ui.row({ key: `grp-${group.key}`, align: "center", gap: 6, w: "full", h: 24, shrink: false }, [
+            ui.row({ key: `grp-${group.key}`, align: "center", gap: 6, w: "full", h: 24, pad: 4, radius: 6,
+                fill: "bg-weak", shrink: false }, [
                 bar(lead, 12),
                 ui.text(group.title, { size: 12, weight: "medium", grow: 1, minW: 0, truncate: true }),
                 ...(group.sub ? [ui.text(group.sub, { size: 10, color: "text-weaker", shrink: false })] : []),
@@ -1636,8 +1637,8 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     function sectionHeader(title, count, color) {
-        return ui.row({ key: `sec-${title}`, align: "center", gap: 6, w: "full", h: 22, shrink: false }, [
-            bar(color || "accent", 12),
+        return ui.row({ key: `sec-${title}`, align: "center", gap: 5, w: "full", h: 20, shrink: false }, [
+            bar(color || "accent", 10),
             ui.text(title, { size: 12, weight: "medium" }),
             ui.text(count === undefined ? "" : String(count), { size: 11, color: "text-weaker", tabular: true }),
         ]);
@@ -1646,22 +1647,22 @@ module.exports = plugin.defineWindow((ctx) => {
     function kpiCard(value, label, color, sub) {
         const active = color && color !== "text-weak";
         return ui.col({
-            key: `kpi-${label}`, grow: 1, minW: 0, fill: "bg-weak", radius: 8,
-            border: "border-weak", borderWidth: 1, pad: 10, gap: 2,
+            key: `kpi-${label}`, grow: 1, minW: 0, fill: "bg-weak", radius: 6,
+            border: "border-weak", borderWidth: 1, pad: 8, gap: 1,
         }, [
-            ui.row({ align: "center", gap: 6, w: "full" }, [
-                ui.col({ w: 3, h: 12, fill: active ? color : "text-weaker", radius: 2, shrink: false }),
+            ui.row({ align: "center", gap: 5, w: "full" }, [
+                ui.col({ w: 3, h: 10, fill: active ? color : "text-weaker", radius: 2, shrink: false }),
                 ui.text(label, { size: 11, color: "text-weak", truncate: true, grow: 1, minW: 0 }),
             ]),
-            ui.text(String(value), { size: 24, weight: "semibold", tabular: true, color: active ? color : "text" }),
+            ui.text(String(value), { size: 20, weight: "semibold", tabular: true, color: active ? color : "text" }),
             ui.text(sub || " ", { size: 10, color: "text-weaker", truncate: true }),
         ]);
     }
 
     function card(key, title, children, color, grow) {
         return ui.col({
-            key, fill: "bg-weak", radius: 8,
-            border: "border-weak", borderWidth: 1, pad: 10, gap: 6, shrink: false,
+            key, fill: "bg-weak", radius: 6,
+            border: "border-weak", borderWidth: 1, pad: 8, gap: 4, shrink: false,
             ...(grow ? { grow: 1, minW: 0 } : { w: "full" }),
         }, [sectionHeader(title, undefined, color), ...children]);
     }
@@ -1745,30 +1746,28 @@ module.exports = plugin.defineWindow((ctx) => {
         const open = isOpen(todo);
         const project = projectOf(todo);
         const pendingForm = todo.form && !todo.form.answer?.at;
+        const meta = [project, todo.session ? sessionLabel(todo.session)?.title : "", ...(todo.replies?.length ? [`${todo.replies.length} 回复`] : [])]
+            .filter(Boolean).join(" · ");
         return ui.col({
-            key: `todo-${todo.id}`, w: "full", gap: 4, pad: 8, radius: 8,
+            key: `todo-${todo.id}`, w: "full", gap: 3, pad: 7, radius: 6,
             fill: "bg-weak", border: "border-weak", borderWidth: 1, shrink: false,
-            ...(indent ? { ml: 12 } : {}),
+            ...(indent ? { ml: 10 } : {}),
             cursor: "pointer", onPress: () => Dialog.Open("todo-detail", { todoId: todo.id }),
         }, [
             ui.row({ align: "center", gap: 8, w: "full" }, [
                 statusBadge(todo),
-                ui.col({ grow: 1 }),
+                ui.text(todo.title, {
+                    size: 12, weight: open ? "medium" : "regular",
+                    color: open ? "text" : "text-weaker",
+                    grow: 1, minW: 0, truncate: true,
+                }),
                 ...(pendingForm ? [ui.text("待回答", { size: 10, color: "status-warning", shrink: false })] : []),
                 ...(todo.links?.length ? [ui.text(`链接 ${todo.links.length}`, { size: 10, color: "text-weaker", shrink: false })] : []),
                 ...(todo.attachments?.length ? [ui.text(`附件 ${todo.attachments.length}`, { size: 10, color: "text-weaker", shrink: false })] : []),
                 ui.text(relTime(todo.updatedAt), { size: 10, color: "text-weaker", tabular: true, shrink: false }),
             ]),
-            ui.text(todo.title, {
-                size: 12, weight: open ? "medium" : "regular",
-                color: open ? "text" : "text-weaker", wrap: true,
-            }),
             ...(todo.detail ? [ui.text(todo.detail.split("\n")[0], { size: 11, color: "text-weaker", truncate: true })] : []),
-            ui.row({ align: "center", gap: 8, w: "full", h: 14 }, [
-                ui.text(project, { size: 10, color: "text-weaker", shrink: false }),
-                ...(todo.session ? [ui.text(sessionLabel(todo.session)?.title || "", { size: 10, color: "text-weaker", truncate: true, grow: 1, minW: 0 })] : [ui.col({ grow: 1 })]),
-                ...(todo.replies?.length ? [ui.text(`${todo.replies.length} 回复`, { size: 10, color: "text-weaker", shrink: false })] : []),
-            ]),
+            ...(meta ? [ui.text(meta, { size: 10, color: "text-weaker", truncate: true })] : []),
         ]);
     }
 
@@ -1892,12 +1891,11 @@ module.exports = plugin.defineWindow((ctx) => {
             ));
         }
         return ui.col({
-            key: "scan-card", w: "full", fill: "bg-weak", radius: 8,
-            border: "border-weak", borderWidth: 1, pad: 10, gap: 4, shrink: false,
+            key: "scan-card", w: "full", fill: "bg-weak", radius: 6,
+            border: "border-weak", borderWidth: 1, pad: 8, gap: 3, shrink: false,
         }, [
             sectionHeader("会话动态", scan ? `${(scan.running?.length ?? 0) + (scan.attention?.length ?? 0)}` : "", "status-info"),
             ui.text(scan ? `扫描于 ${clockTime(scan.at)} · ${relTime(scan.at)}` : "尚未扫描", { size: 10, color: "text-weaker" }),
-            ui.text("显示：运行中的会话，以及近 7 天被中断/失败的会话", { size: 10, color: "text-weaker", wrap: true }),
             ...rows,
         ]);
     }
@@ -1905,8 +1903,8 @@ module.exports = plugin.defineWindow((ctx) => {
     function doneCard(doneItems, total) {
         if (!doneItems.length) return null;
         return ui.col({
-            key: "done-card", w: "full", fill: "bg-weak", radius: 8,
-            border: "border-weak", borderWidth: 1, pad: 10, gap: 4, shrink: false,
+            key: "done-card", w: "full", fill: "bg-weak", radius: 6,
+            border: "border-weak", borderWidth: 1, pad: 8, gap: 3, shrink: false,
         }, [
             ui.row({ key: "done-header", align: "center", gap: 6, w: "full", h: 20 }, [
                 bar("status-success", 12),
@@ -1916,7 +1914,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 ui.button({ text: "历史", size: "small", variant: "ghost", onPress: () => Dialog.Open("done-history") }),
                 ui.button({ text: "清除全部", size: "small", variant: "ghost", onPress: clearDone }),
             ]),
-            ...doneItems.map((todo) => ui.row({ key: `done-${todo.id}`, align: "center", gap: 6, w: "full", h: 22 }, [
+            ...doneItems.map((todo) => ui.row({ key: `done-${todo.id}`, align: "center", gap: 4, w: "full", h: 20 }, [
                 ui.text("✓", { size: 11, color: "status-success", shrink: false }),
                 ui.text(todo.title, { size: 12, color: "text-weak", grow: 1, minW: 0, truncate: true }),
                 ui.text(relTime(todo.doneAt), { size: 11, color: "text-weaker", tabular: true, shrink: false }),
@@ -2209,7 +2207,7 @@ module.exports = plugin.defineWindow((ctx) => {
             const weekNames = ["日", "一", "二", "三", "四", "五", "六"];
             const dateText = `${now.getMonth() + 1}月${now.getDate()}日 周${weekNames[now.getDay()]}`;
 
-            const header = ui.row({ key: "butler-header", align: "center", gap: 8, w: "full", shrink: false }, [
+            const header = ui.row({ key: "butler-header", align: "center", gap: 6, w: "full", shrink: false }, [
                 ui.col({ grow: 1, minW: 0, gap: 1 }, [
                     ui.text("管家 · 待验收工作台", { size: 15, weight: "semibold", truncate: true }),
                     ui.text(dateText, { size: 11, color: "text-weak" }),
@@ -2242,7 +2240,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
             const addedToday = items.filter((todo) => new Date(todo.createdAt ?? 0).toDateString() === now.toDateString()).length;
             const doneToday = doneItems.filter((todo) => todo.doneAt && new Date(todo.doneAt).toDateString() === now.toDateString()).length;
-            const stats = ui.row({ key: "butler-stats", gap: 8, w: "full", shrink: false }, [
+            const stats = ui.row({ key: "butler-stats", gap: 6, w: "full", shrink: false }, [
                 kpiCard(open.length, "待验收", "accent", addedToday ? `今日新增 ${addedToday}` : "全部清空"),
                 kpiCard(countOf("active"), "进行中", countOf("active") > 0 ? "status-info" : "text-weak", countOf("active") > 0 ? "任务正在执行" : "无进行中任务"),
                 kpiCard(countOf("review"), "待确认", countOf("review") > 0 ? "status-warning" : "text-weak", countOf("review") > 0 ? "等你验收或回答" : "无需确认"),
@@ -2256,14 +2254,14 @@ module.exports = plugin.defineWindow((ctx) => {
                 weekCard(items, analyticsWide),
             ];
             const analytics = analyticsWide
-                ? ui.row({ key: "butler-analytics", gap: 8, w: "full", shrink: false }, analyticsCards)
+                ? ui.row({ key: "butler-analytics", gap: 6, w: "full", shrink: false }, analyticsCards)
                 : ui.col({ key: "butler-analytics", gap: 8, w: "full" }, analyticsCards);
 
             const addRow = ui.row({ key: "butler-add", align: "center", gap: 6, w: "full", shrink: false }, [
                 view.Memo("add-entry-field", `${entry.Version()}:${fieldTick.entry.Version()}`, () => ui.field({
                     key: "butler-add-entry", editor: entry, label: "新增事项",
                     placeholder: "新增事项标题（回车添加，默认「计划」状态）",
-                    w: wide ? 420 : Math.max(160, width - 140), size: "small",
+                    w: "full", grow: 1, minW: 0, size: "small",
                 })),
                 ui.button({ text: "添加", size: "small", onPress: addTodo }),
             ]);
@@ -2306,7 +2304,8 @@ module.exports = plugin.defineWindow((ctx) => {
             }
 
             const left = ui.col({ key: "butler-left", grow: 1, minW: 0, gap: 6, w: "full" }, [
-                ui.row({ key: "todo-header", align: "center", gap: 6, w: "full", h: 22, shrink: false }, [
+                ui.row({ key: "todo-header", align: "center", gap: 6, w: "full", h: 24, pad: 4, radius: 6,
+                    fill: "bg-weak", shrink: false }, [
                     bar("accent", 12),
                     ui.text("待验收清单", { size: 12, weight: "medium" }),
                     ui.text(String(open.length), { size: 11, color: "text-weaker", tabular: true }),
@@ -2329,15 +2328,15 @@ module.exports = plugin.defineWindow((ctx) => {
             ]);
 
             const main = wide
-                ? ui.row({ key: "butler-main", gap: 12, w: "full", align: "start" }, [left, right])
+                ? ui.row({ key: "butler-main", gap: 10, w: "full", align: "start" }, [left, right])
                 : ui.col({ key: "butler-main", gap: 8, w: "full" }, [left, right]);
 
             const footer = ui.row({ key: "butler-footer", justify: "end", w: "full", shrink: false }, [
                 ui.text(`v${version} · 数据保存在本地 Rune${digestAt.Get() ? ` · 巡检 ${dateStamp(digestAt.Get())}` : ""}`, { size: 10, color: "text-weaker" }),
             ]);
 
-            return ui.col({ key: "butler-root", w: "full", h: "full", fill: "bg-base", pad: 14, gap: 10, clip: true }, [
-                ui.col({ grow: 1, minH: 0, w: "full", gap: 10, scrollY: true }, [
+            return ui.col({ key: "butler-root", w: "full", h: "full", fill: "bg-base", pad: 12, gap: 8, clip: true }, [
+                ui.col({ grow: 1, minH: 0, w: "full", gap: 8, scrollY: true }, [
                     header, stats, analytics, addRow, main,
                 ]),
                 footer,
