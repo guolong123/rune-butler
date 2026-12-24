@@ -12,7 +12,7 @@ const STATUS_BG = {
     blocked: "status-danger-bg",
     done: "status-success-bg",
 };
-const version = "0.27.6";
+const version = "0.27.7";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -1588,9 +1588,7 @@ module.exports = plugin.defineWindow((ctx) => {
         const groupOpen = group.items.filter(isOpen).sort(byStatus);
         const groupDone = group.items.filter((todo) => !isOpen(todo))
             .sort((a, b) => (b.doneAt ?? 0) - (a.doneAt ?? 0)).slice(0, 5);
-        const lead = group.kind === "status"
-            ? STATUS_COLOR[group.status]
-            : group.openCount ? "accent" : "status-success";
+        const lead = "accent";
         const foldKey = `grp:${group.kind}:${group.key}`;
         const folded = collapsedSections.has(foldKey);
         const toggle = () => toggleCollapsed(foldKey);
@@ -1608,13 +1606,13 @@ module.exports = plugin.defineWindow((ctx) => {
                 }),
                 ...(group.sub ? [ui.text(group.sub, { size: 10, color: "text-weaker", shrink: false })] : []),
                 ui.text(`${group.openCount} 待验收`, {
-                    size: 10, color: group.openCount ? "accent" : "text-weaker",
+                    size: 10, color: "accent",
                     pad: 2, fill: "accent-subtle", radius: 4, tabular: true, shrink: false,
                 }),
-                ...(group.doneCount ? [ui.text(`${group.doneCount} 完成`, {
+                ui.text(`${group.doneCount} 完成`, {
                     size: 10, color: "status-success",
                     pad: 2, fill: "status-success-bg", radius: 4, tabular: true, shrink: false,
-                })] : []),
+                }),
                 ...(group.link ? [
                     ui.button({
                         text: isExempt(group.link.id) ? "豁免 ✓" : "豁免",
