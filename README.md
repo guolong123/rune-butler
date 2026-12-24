@@ -48,6 +48,7 @@
 | `butler_done` | `{ id }` |
 | `butler_remove` | `{ id }` |
 | `butler_attachment` | `{ id, name }` — 读取本地附件文本内容（≤256KB） |
+| `butler_sessions` | `{ query?, directory?, limit? }` — 按关键词/目录检索历史会话（派活前必查） |
 | `butler_scan` | `{}` |
 | `butler_digest` | `{}` |
 
@@ -69,7 +70,8 @@
 - **管家会话**：输入 `/butler-me` 或点面板「设为管家」，worker 回报会发到这里
 - **butler CLI**（服务器侧派活）：`~/.butler/bin/butler`
   ```bash
-  butler spawn --type <类型> --title "<标题>" --brief <简报文件> [--dir <目录>] [--session <ses_id>] [--model provider/model]
+  butler sessions --query "<关键词>" [--dir <目录>]   # 查历史会话
+butler spawn --match "<关键词>" --type <类型> --title "<标题>" --brief <简报文件> [--dir <目录>] [--session <ses_id>] [--model provider/model]
   butler ps / butler wait <job> / butler stop <job> / butler done <job> --result "…"
   ```
   未传 `--model` 时使用看板「模型」设置里的默认模型；续接已有会话继承原会话模型。
@@ -88,6 +90,7 @@
 
 ## 更新日志
 
+- **v0.22.0**：会话索引与续接——新增 MCP `butler_sessions`；CLI `butler sessions` 与 `butler spawn --match`（按关键词/目录匹配已有会话并续接，避免重复新建）；skill 3.12.0 与 butler agent 1.1.0 写死「派活前先查历史会话」
 - **v0.21.0**：修复 automation 跨 server 错位（绑定会话不属于执行 server 时 server 会新建会话）——注册前校验会话同 server，并清理其它 server 上的同名巡检/周报任务
 - **v0.20.6**：「其它内容」与附件路径输入框改为原生单行，滚动区去掉子 Memo（输入框全部处于非 memo 区域）
 - **v0.20.5**：详情弹窗重构——去掉整窗 Memo，重内容用子 Memo；回复框改为非 memo 区域的原生单行输入（全选/复制粘贴/退格正常，Enter 发送）

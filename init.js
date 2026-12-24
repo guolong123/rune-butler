@@ -5,7 +5,7 @@ const { registerButlerTools } = require("./tools");
 const { SKILL_VERSION, utf8ToBase64, installCommand } = require("./skill");
 const { AGENT_VERSION, AGENT_NAME, installCommand: agentInstallCommand } = require("./agent");
 
-const version = "0.21.0";
+const version = "0.22.0";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -233,6 +233,37 @@ module.exports = plugin.defineWindow((ctx) => {
         changed.Fire();
         Toast?.Info?.(`自动关闭 ${mergedIds.length} 条待验收`, "关联 PR 已全部合并（可在完成历史里恢复）");
         return mergedIds.length;
+    }
+
+    async function listSessions({ query = "", directory = "", limit = 20 } = {}) {
+        let raw = [];
+        try {
+            raw = await request("GET", "/api/session?limit=100", undefined, 15);
+        } catch (error) {
+            return [];
+        }
+        const q = String(query || "").trim().toLowerCase();
+        const dir = String(directory || "").trim().toLowerCase();
+        const out = [];
+        for (const info of Array.isArray(raw) ? raw : []) {
+            if (!info?.id) continue;
+            const title = String(info.title || "").trim();
+            const path = String((info.location || {}).directory || "").trim();
+            if (dir && !path.toLowerCase().includes(dir)) continue;
+            let score = 0;
+            if (q) {
+                if (title.toLowerCase().includes(q)) score += 3;
+                if (path.toLowerCase().includes(q)) score += 1;
+                if (!score) continue;
+            }
+            const t = info.time || {};
+            out.push({
+                id: info.id, title: title || "(untitled)", directory: path,
+                outcome: info.outcome || null, updated: summarizeSession(info).updated,
+                score,
+            });
+        }
+        return out.sort((a, b) => b.score - a.score || b.updated - a.updated).slice(0, Math.min(limit, 50));
     }
 
     function summarizeSession(session) {
@@ -2590,7 +2621,7 @@ module.exports = plugin.defineWindow((ctx) => {
     }
     tick();
 
-    registerButlerTools(ctx, { todos, System, scan, resolveServer, markCall: markButlerCall, digest: () => ingestDigest(true), materialize: materializeAttachment, readAttachment });
+    registerButlerTools(ctx, { todos, System, scan, resolveServer, markCall: markButlerCall, digest: () => ingestDigest(true), materialize: materializeAttachment, readAttachment, listSessions });
 
     void syncSkill();
     void syncAgent();

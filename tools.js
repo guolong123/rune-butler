@@ -74,6 +74,7 @@ const tools = {
     attachment: ["Read the content of one of the USER's local attachments (text only, up to 256 KB). Call butler_list first to see attachment names for an item.", { id: string, name: { type: "string", minLength: 1 } }, ["id", "name"]],
     digest: ["Force-read the morning digest (~/.butler/digest.json) and merge it into the workbench. Returns diagnostics (home, read, parsed, items, added, updated, error).", {}, []],
     scan: ["Scan connected OpenCode sessions and return attention signals: running sessions, recently interrupted/failed sessions. Call this before adding todos to keep the workbench accurate.", {}, []],
+    sessions: ["Search historical OpenCode sessions by title/directory keyword BEFORE spawning a worker, so you can continue an existing session and keep its context. Returns { id, title, directory, outcome, updated, priority, todos } sorted by relevance then recency.", { query: string, directory: string, limit: { type: "number" } }, []],
 };
 
 function findTodo(items, id) {
@@ -83,7 +84,7 @@ function findTodo(items, id) {
 }
 
 function registerButlerTools(ctx, deps) {
-    const { todos, System, scan, resolveServer, markCall } = deps;
+    const { todos, System, scan, resolveServer, markCall, listSessions } = deps;
 
     async function call(name, args, context) {
         if (["add", "update", "done", "remove"].includes(name)) markCall?.(context?.sessionId);
@@ -128,6 +129,23 @@ function registerButlerTools(ctx, deps) {
             return todo;
         }
 
+        if (name === "sessions") {
+            if (!listSessions) return { sessions: [], error: "not available" };
+            const found = listSessions({ query: args.query || "", directory: args.directory || "", limit: args.limit || 20 });
+            const bySession = new Map();
+            for (const todo of items) {
+                if (!todo.session?.id) continue;
+                if (!bySession.has(todo.session.id)) bySession.set(todo.session.id, []);
+                bySession.get(todo.session.id).push(todo.id);
+            }
+            return {
+                total: found.length,
+                sessions: found.map((entry) => ({
+                    ...entry,
+                    todos: bySession.get(entry.id) || [],
+                })),
+            };
+        }
         if (name === "scan") return scan();
         if (name === "digest") return deps.digest();
         if (name === "attachment") {
