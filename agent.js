@@ -1,10 +1,10 @@
 // Butler agent：随插件同步到服务器的全局 agent 目录（~/.config/opencode/agent/butler.md）。
 // 通过 permission 限制管家：禁止 subagent/task，执行类工具收紧。
-const AGENT_VERSION = "1.2.0";
+const AGENT_VERSION = "1.3.0";
 const AGENT_NAME = "butler";
 
 const AGENT_MD = `---
-description: 管家（orchestrator）：只协调不执行，禁止 subagent，派活一律用 butler 命令
+description: 管家（orchestrator）：只协调不执行，禁止 subagent，派活用 MCP butler_dispatch（或已安装节点上的 butler spawn）
 mode: primary
 permission:
   task: deny

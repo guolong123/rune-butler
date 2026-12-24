@@ -5,7 +5,7 @@ const { registerButlerTools } = require("./tools");
 const { SKILL_VERSION, SKILL_MD, utf8ToBase64, installCommand } = require("./skill");
 const { AGENT_VERSION, AGENT_NAME, AGENT_MD, installCommand: agentInstallCommand } = require("./agent");
 
-const version = "0.24.1";
+const version = "0.24.2";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -1087,8 +1087,8 @@ module.exports = plugin.defineWindow((ctx) => {
         const butlerServer = butler.server || serverKey();
         const text = await lastUserText(sessionID, readServer);
         if (!text) return;
-        // 看板内部消息（回答/回复）与管家的派活简报不算用户新任务；子会话的注入消息也不是用户发的
-        if (/^【(看板|任务|worker 回报)/.test(text)) return;
+        // 插件自发消息（通知/回报/看板回答/派活简报）不算用户新需求，避免回声循环
+        if (PLUGIN_MSG.test(text) || /^【看板/.test(text)) return;
         if (/^You are a subagent spawned by another session/.test(text)) return;
         if (lastUserNotified.get(sessionID) === text) return;
         lastUserNotified.set(sessionID, text);
@@ -1143,11 +1143,14 @@ module.exports = plugin.defineWindow((ctx) => {
             ...(excerpt ? [excerpt] : []),
             "",
             "请按步骤处理，不要跳过：",
-            "1. 查会话：需要更多上下文时，用 `opencode api get \"/api/session/<会话ID>/message?type=user&order=desc&limit=1\" --server <server>`（用户输入）或 `type=assistant`（回复）读全文。**--server 必须用上面括号里的地址**（跨节点时不带会查不到）；也可以在 Rune 打开该会话。",
-            "2. 判定：先对照「最近用户输入」检查用户的要求是否都已满足，再提取「结论 / 遗留问题 / 等用户决定的问题」。worker 说「无用户动作」不等于真没有：用户输入里还有未完成的请求（如「重启后要能自动恢复」「帮我确认 X」）→ 必须登记。",
-            "3. 登记或更新看板：",
+            "1. 查会话：优先 `butler_sessions({ query: \"<项目或关键词>\" })` 找历史会话与关联条目；需要读全文时，用 `opencode api get \"/api/session/<会话ID>/message?type=user&order=desc&limit=1\" --server <server>`（或 `type=assistant`）。**--server 必须用上面括号里的地址**（跨节点时不带会查不到）。",
+            "2. 判定：对照「最近用户输入」检查用户要求是否都已满足，再提取「结论 / 遗留问题 / 等用户决定的问题」。worker 说「无用户动作」不等于真没有：用户输入里还有未完成的请求（如「重启后要能自动恢复」「帮我确认 X」）→ 必须登记。若这段回报只是管家响应【用户消息】通知做的看板维护，直接忽略，不重复判定。",
+            "3. 登记、转达或派活（全部用 MCP 工具，不依赖节点 CLI）：",
             "   - 有等用户决定的问题或未完成的用户请求 → butler_add（标题写问题，detail 写背景和选项，尽量带 form: single/multi/text，links 关联 PR/文档）",
-            "   - 已有对应条目 → butler_update 更新 detail（顺带把状态从 active 改为 review/blocked）",
+            "   - 已有对应条目 → butler_update 更新 detail / status（顺带把状态从 active 改为 review/blocked）",
+            "   - 需要把用户回复转达给关联会话 → butler_send({ session_id, text })，不要自己做",
+            "   - 需要派新任务或续接 → butler_dispatch({ session_id | match, brief, title })，先看 butler_sessions 再决定",
+            "   - 查看派活状态 / 中断 → butler_jobs / butler_stop；已豁免的会话与节点不会发来回报",
             "   - 确实没有新的用户动作 → 忽略，不打扰用户。",
         ].join("\n");
         try {
@@ -1155,6 +1158,27 @@ module.exports = plugin.defineWindow((ctx) => {
         } catch (error) {
             // 汇报失败时静默
         }
+    }
+
+    // 插件自发消息前缀（不是用户的新需求，不通知也不再回报）
+    const PLUGIN_MSG = /^【(用户消息|worker 回报|看板回答|看板回复|任务)/;
+
+    // 只向「在 Rune 中打开」的管家会话投递：否则 MCP 写工具会报
+    // This session isn't open in OpenCode (Rune)，形成通知空转
+    function activeButler() {
+        const saved = butlerSession.Get();
+        let open = [];
+        try {
+            open = Sessions.Open() || [];
+        } catch (error) {
+            open = [];
+        }
+        const isOpen = (link) => open.some((item) => item.id === link?.id);
+        if (saved?.id && isOpen(saved)) return saved;
+        // 回退：打开的会话里找 butler agent 或标题带「管家」
+        const fallback = open.find((item) => item.agent === "butler" || /管家/.test(item.title || ""));
+        if (fallback) return { id: fallback.id, server: fallback.serverId || saved?.server || serverKey() };
+        return null;
     }
 
     async function onSessionEvent(ev) {
@@ -1166,7 +1190,7 @@ module.exports = plugin.defineWindow((ctx) => {
             state.butler = false;
             state.tools = [];
             // 用户刚发出消息：让管家判定是否需要看板跟踪（明确告知不是发给管家的）
-            const butler = butlerSession.Get();
+            const butler = activeButler();
             if (watchExec.Get() && butler?.id && butler.id !== sessionID && !isSuppressed(sessionID, ev?.serverId)) {
                 void notifyButlerUserMessage(butler, sessionID, ev?.serverId || undefined);
             }
@@ -1175,19 +1199,25 @@ module.exports = plugin.defineWindow((ctx) => {
             if (BUTLER_WRITE.test(name)) state.butler = true;
             if (name && state.tools.length < 12) state.tools.push(name);
             // 管家纪律：不能自己开 subagent 执行任务，派活要用 butler spawn
-            if (/^(subagent|task)$/.test(name) && butlerSession.Get()?.id === sessionID) {
-                Toast?.Error?.("管家不应该执行任务", "请用 butler spawn 派活给 worker，不要开 subagent");
+            const currentButler = activeButler();
+            if (/^(subagent|task)$/.test(name) && currentButler?.id === sessionID) {
+                Toast?.Error?.("管家不应该执行任务", "请用 butler_dispatch 派活给 worker，不要开 subagent");
             }
         } else if (/^session\.execution\.(succeeded|failed|interrupted)$/.test(type)) {
             const outcome = type.split(".").pop();
-            const butler = butlerSession.Get();
+            const butler = activeButler();
             const now = Date.now();
             const eventServer = ev?.serverId || undefined;
             // 会话必须真实存在（在事件来源 server 上查），否则不回报，避免幽灵会话刷屏
             const exists = watchExec.Get() && butler?.id && butler.id !== sessionID
                 ? await sessionExists(sessionID, eventServer || butler.server || serverKey())
                 : false;
+            // 回声抑制：若本次执行只是响应插件通知（最近用户输入是插件自发消息），
+            // 且本轮动了 butler_* 写工具，就不再把这次看板维护回报一次
+            const lastUser = await lastUserText(sessionID, eventServer || butler?.server || serverKey());
+            const echoButlerAction = PLUGIN_MSG.test(lastUser) && state.tools.some((name) => BUTLER_WRITE.test(name));
             const deliver = exists
+                && !echoButlerAction
                 && !isSuppressed(sessionID, eventServer)
                 && !isSubagentSession(sessionID)
                 && await watchedSession(sessionID)
@@ -1227,6 +1257,11 @@ module.exports = plugin.defineWindow((ctx) => {
         const routed = Sessions.Routed();
         if (!routed?.id) {
             Toast?.Info?.("没有打开的会话");
+            return;
+        }
+        const currentButler = activeButler();
+        if (!currentButler || currentButler.id !== routed.id) {
+            Toast?.Error?.("该会话未在 Rune 中打开", "请先在 Rune 打开此会话再设为管家，否则但书 MCP 写工具不可用");
             return;
         }
         const link = { id: routed.id, server: routed.serverId || serverKey() };
@@ -1965,7 +2000,7 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     async function sendToButler(text) {
-        const butler = butlerSession.Get();
+        const butler = activeButler() || butlerSession.Get();
         if (!butler?.id) {
             Toast?.Error?.("未设置管家会话", "先在会话里运行 /butler-me");
             return false;
