@@ -12,7 +12,7 @@ const STATUS_BG = {
     blocked: "status-danger-bg",
     done: "status-success-bg",
 };
-const version = "0.27.5";
+const version = "0.27.6";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -59,8 +59,6 @@ module.exports = plugin.defineWindow((ctx) => {
     let scanning = false;
     let showCleared = false;
     const clearedToggled = ctx.CreateSignal();
-    const expandedDone = new Set();
-    const doneToggled = ctx.CreateSignal();
     // 分区折叠：清单整体与每个分组标题均可点击展开/收起
     const collapsedSections = new Set();
     const collapsedChanged = ctx.CreateSignal();
@@ -1586,12 +1584,6 @@ module.exports = plugin.defineWindow((ctx) => {
         clearedToggled.Fire();
     }
 
-    function toggleGroupDone(key) {
-        if (expandedDone.has(key)) expandedDone.delete(key);
-        else expandedDone.add(key);
-        doneToggled.Fire();
-    }
-
     function groupBlock(group) {
         const groupOpen = group.items.filter(isOpen).sort(byStatus);
         const groupDone = group.items.filter((todo) => !isOpen(todo))
@@ -1637,21 +1629,10 @@ module.exports = plugin.defineWindow((ctx) => {
                 ] : []),
             ]),
             ...(folded ? [] : groupOpen.map((todo) => todoCard(todo, true))),
+            // 「已完成」分组直接由分组头展开/收起，不再额外显示一行「N 已完成 展开」
+            ...(!folded && group.kind === "status" && group.status === "done"
+                ? groupDone.map((todo) => todoCard(todo, true)) : []),
         ];
-        if (!folded && group.doneCount) {
-            const expanded = expandedDone.has(group.key);
-            nodes.push(ui.row({
-                key: `done-toggle-${group.key}`, align: "center", gap: 8, w: "full", h: 24, shrink: false,
-                cursor: "pointer", onPress: () => toggleGroupDone(group.key),
-            }, [
-                ui.col({ w: 12, shrink: false }),
-                ui.text(expanded ? "▾" : "▸", { size: 9, color: "text-weaker", shrink: false }),
-                ui.text(`${group.doneCount} 已完成`, { size: 10, color: "text-weaker" }),
-                ui.col({ grow: 1 }),
-                ui.text(expanded ? "收起" : "展开", { size: 10, color: "text-weaker" }),
-            ]));
-            if (expanded) for (const todo of groupDone) nodes.push(todoCard(todo, true));
-        }
         return nodes;
     }
 
@@ -2298,7 +2279,7 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     function render(view, props) {
-        return view.Memo("butler", `${todos.Version()}:${scanChanged.Version()}:${pinned.Version()}:${groupMode.Version()}:${clearedToggled.Version()}:${doneToggled.Version()}:${collapsedChanged.Version()}:${digestAt.Version()}:${butlerSession.Version()}:${exempt.Version()}:${modelPref.Version()}:${weeklies.Version()}:${dailies.Version()}`, () => {
+        return view.Memo("butler", `${todos.Version()}:${scanChanged.Version()}:${pinned.Version()}:${groupMode.Version()}:${clearedToggled.Version()}:${collapsedChanged.Version()}:${digestAt.Version()}:${butlerSession.Version()}:${exempt.Version()}:${modelPref.Version()}:${weeklies.Version()}:${dailies.Version()}`, () => {
             const width = props.width || 460;
             const wide = width >= 700;
             const items = state().items;
