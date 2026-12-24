@@ -5,7 +5,7 @@ const { registerButlerTools } = require("./tools");
 const { SKILL_VERSION, SKILL_MD, utf8ToBase64, installCommand } = require("./skill");
 const { AGENT_VERSION, AGENT_NAME, AGENT_MD, installCommand: agentInstallCommand } = require("./agent");
 
-const version = "0.24.0";
+const version = "0.24.1";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -153,32 +153,42 @@ module.exports = plugin.defineWindow((ctx) => {
         return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:|\/|$)/.test(endpointOf(serverId));
     }
 
-    async function writeLocalConfig(target, base64) {
-        const check = await Process.RunAsync({
+    // targetExpr 是 sh 表达式（含 $HOME，由脚本自身一次展开，不能作为 $1 传入否则不会二次展开）
+    async function writeLocalConfig(targetExpr, base64) {
+        const cmp = await Process.RunAsync({
             program: "sh",
-            args: ["-c", 'if [ -f "$1" ] && printf %s "$2" | base64 -d | cmp -s - "$1"; then echo same; else echo diff; fi', "_", target, base64],
+            args: ["-c", `if [ -f ${targetExpr} ] && printf %s "$1" | base64 -d | cmp -s - ${targetExpr}; then echo same; else echo diff; fi`, "_", base64],
         });
-        if (!check?.ok) throw new Error(check?.stderr || "读取本地配置失败");
-        if (String(check.stdout || "").trim() === "same") return false;
-        const res = await Process.RunAsync({
+        if (!cmp?.ok) throw new Error(cmp?.stderr || "读取本地配置失败");
+        if (String(cmp.stdout || "").trim() === "same") return false;
+        const write = await Process.RunAsync({
             program: "sh",
-            args: ["-c", 'mkdir -p "$(dirname "$1")" && printf %s "$2" | base64 -d > "$1"', "_", target, base64],
+            args: ["-c", `mkdir -p "$(dirname ${targetExpr})" && printf %s "$1" | base64 -d > ${targetExpr}`, "_", base64],
         });
-        if (!res?.ok) throw new Error(res?.stderr || "写入本地配置失败");
+        if (!write?.ok) throw new Error(write?.stderr || "写入本地配置失败");
         return true;
+    }
+
+    async function localHomeHint() {
+        try {
+            const res = await Process.RunAsync({ program: "sh", args: ["-c", 'printf %s "$HOME"'] });
+            return String(res?.stdout || "").trim();
+        } catch (error) {
+            return "";
+        }
     }
 
     async function syncLocalFiles({ serverId, force, name }) {
         const isSkill = name === SYNC_AUTOMATION;
         const versionStore = isSkill ? skillVersion : agentVersion;
         const version = isSkill ? SKILL_VERSION : AGENT_VERSION;
-        const target = isSkill
-            ? "$HOME/.config/opencode/skills/butler/SKILL.md"
-            : "$HOME/.config/opencode/agent/butler.md";
+        const targetExpr = isSkill
+            ? '"$HOME/.config/opencode/skills/butler/SKILL.md"'
+            : '"$HOME/.config/opencode/agent/butler.md"';
         const content = isSkill ? SKILL_MD : AGENT_MD;
         const label = isSkill ? "管家 skill" : "管家 agent";
         // 每次都做轻量比对：文件被删或内容过期会自动补写，相同则不动
-        const wrote = await writeLocalConfig(target, utf8ToBase64(content));
+        const wrote = await writeLocalConfig(targetExpr, utf8ToBase64(content));
         setServerVersion(versionStore, serverId, version);
         Toast?.Info?.(`${label} 已同步到本机`, wrote
             ? "点「重载服务器配置」让技能/agent 生效"
@@ -194,8 +204,10 @@ module.exports = plugin.defineWindow((ctx) => {
             try {
                 return await syncLocalFiles({ serverId: primary, force, name });
             } catch (error) {
-                recordSyncError(name, `本地写入: ${error?.message || error}`);
-                Toast?.Error?.(`${label} 同步失败`, String(error?.message || error).slice(0, 160));
+                const home = await localHomeHint();
+                const detail = `${error?.message || error}${home ? `（HOME=${home}）` : ""}`;
+                recordSyncError(name, `本地写入: ${detail}`);
+                Toast?.Error?.(`${label} 同步失败`, String(detail).slice(0, 160));
                 return false;
             }
         }
