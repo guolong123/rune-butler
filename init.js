@@ -12,7 +12,7 @@ const STATUS_BG = {
     blocked: "status-danger-bg",
     done: "status-success-bg",
 };
-const version = "0.28.3";
+const version = "0.28.4";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;

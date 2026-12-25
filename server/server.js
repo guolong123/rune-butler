@@ -240,7 +240,7 @@ async function dispatchTask(ctx, state, args, sessionId) {
         targetId = created?.id || created?.data?.id;
     }
     if (!targetId) throw new Error("无法创建或定位 worker 会话");
-    if (!remoteAuthority()) markEcho(targetId, args.brief);
+    markEcho(targetId, args.brief);
     await sessionApi(ctx).prompt({ sessionID: targetId, text: args.brief });
     const job = {
         id: randomUUID().slice(0, 8), session: { id: targetId },
@@ -346,7 +346,7 @@ async function callTool(ctx, name, args, context) {
         return { total: jobs.length, jobs: args.status ? jobs.filter((j) => j.status === args.status) : jobs };
     }
     if (name === "send") {
-        if (!remoteAuthority()) markEcho(args.session_id, args.text);
+        markEcho(args.session_id, args.text);
         await sessionApi(ctx).prompt({ sessionID: args.session_id, text: args.text });
         return { sent: true, session_id: args.session_id };
     }
@@ -414,16 +414,47 @@ export default {
                     if (url.pathname === "/butler/sessions/prompt" && req.method === "POST") {
                         const body = await req.json();
                         markEcho(body?.sessionID, body?.text);
+                        const remote = remoteAuthority();
+                        if (remote) {
+                            const resp = await fetch(`${remote.url}/butler/sessions/prompt`, {
+                                method: "POST",
+                                headers: { "x-butler-token": remote.token, "content-type": "application/json" },
+                                body: JSON.stringify(body),
+                            });
+                            if (!resp.ok) throw new Error(`remote prompt failed: ${resp.status}`);
+                            return Response.json(await resp.json());
+                        }
                         return Response.json((await ctx.session.prompt(body)) ?? { ok: true });
                     }
                     if (url.pathname === "/butler/echo/mark" && req.method === "POST") {
                         const body = await req.json();
                         markEcho(body?.session_id, body?.text);
+                        const remote = remoteAuthority();
+                        if (remote) {
+                            await fetch(`${remote.url}/butler/echo/mark`, {
+                                method: "POST",
+                                headers: { "x-butler-token": remote.token, "content-type": "application/json" },
+                                body: JSON.stringify(body),
+                            }).catch(() => {});
+                        }
                         return Response.json({ ok: true });
                     }
                     if (url.pathname === "/butler/echo/check" && req.method === "POST") {
                         const body = await req.json();
-                        return Response.json({ echo: isEcho(body?.session_id, body?.text, true) });
+                        const localHit = isEcho(body?.session_id, body?.text, true);
+                        let remoteHit = false;
+                        const remote = remoteAuthority();
+                        if (remote) {
+                            try {
+                                const resp = await fetch(`${remote.url}/butler/echo/check`, {
+                                    method: "POST",
+                                    headers: { "x-butler-token": remote.token, "content-type": "application/json" },
+                                    body: JSON.stringify(body),
+                                });
+                                remoteHit = Boolean(resp.ok && (await resp.json()).echo);
+                            } catch { /* ignore */ }
+                        }
+                        return Response.json({ echo: localHit || remoteHit });
                     }
                     if (url.pathname === "/butler/sessions/interrupt" && req.method === "POST") {
                         return Response.json((await ctx.session.interrupt(await req.json())) ?? { ok: true });

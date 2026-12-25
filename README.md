@@ -116,6 +116,7 @@ butler spawn --match "<关键词>" --type <类型> --title "<标题>" --brief <�
 
 ## 更新日志
 
+- **v0.28.4**：回声指纹双端登记 + 查询代理，修复 Mac 侧 49375 查不到 78 侧 `butler_send` 指纹导致的回声
 - **v0.28.3**：回声抑制——管家/插件主动经 `butler_send` / `butler_dispatch` / `postPrompt` 发出的消息在 49375 登记指纹，监听普通会话时比对并跳过，避免自触发【用户消息】重复判定
 - **v0.28.2**：server 插件增加 49375 会话代理端点，远端转发模式下 `butler_send / dispatch / sessions / stop / scan` 也操作权威 server 的会话，修复 `Session not found`
 - **v0.28.1**：server 插件支持 `~/.butler/server-bridge.json` 远端权威转发，多台 OpenCode server（如 Mac 本机与 78）上的管家会话共用同一份看板工具与数据
