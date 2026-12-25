@@ -14,7 +14,20 @@ const STATE_KEY = "butler.state";
 const BRIDGE_PORT = 49375;
 const BRIDGE_HOST = "0.0.0.0";
 const BRIDGE_TOKEN = "rune-butler-local-v1";
+const BRIDGE_CONFIG = path.join(os.homedir(), ".butler", "server-bridge.json");
 const DEFAULT_STATE = { "butler-todos": { items: [] } };
+
+// 若本机配置了远端权威地址，则所有工具与本地桥接都代理到该地址，
+// 让多台 OpenCode server 上的会话操作同一份看板数据。
+function remoteAuthority() {
+    try {
+        const cfg = JSON.parse(fs.readFileSync(BRIDGE_CONFIG, "utf8"));
+        if (cfg && typeof cfg.url === "string" && /^https?:/.test(cfg.url)) {
+            return { url: cfg.url.replace(/\/+$/, ""), token: cfg.token || BRIDGE_TOKEN };
+        }
+    } catch { /* no remote config */ }
+    return null;
+}
 
 function clone(value) {
     return JSON.parse(JSON.stringify(value));
@@ -34,11 +47,28 @@ function relTime(ts) {
 }
 
 async function readState(ctx) {
+    const remote = remoteAuthority();
+    if (remote) {
+        const resp = await fetch(`${remote.url}/butler/state`, { headers: { "x-butler-token": remote.token } });
+        if (!resp.ok) throw new Error(`remote authority read failed: ${resp.status}`);
+        const data = await resp.json();
+        return data && typeof data === "object" ? data : clone(DEFAULT_STATE);
+    }
     const value = await ctx.storage.get(STATE_KEY);
     return value && typeof value === "object" ? clone(value) : clone(DEFAULT_STATE);
 }
 
 async function saveState(ctx, state) {
+    const remote = remoteAuthority();
+    if (remote) {
+        const resp = await fetch(`${remote.url}/butler/state`, {
+            method: "POST",
+            headers: { "x-butler-token": remote.token, "content-type": "application/json" },
+            body: JSON.stringify({ state }),
+        });
+        if (!resp.ok) throw new Error(`remote authority write failed: ${resp.status}`);
+        return state;
+    }
     await ctx.storage.set(STATE_KEY, state);
     return state;
 }

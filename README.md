@@ -101,12 +101,22 @@ butler spawn --match "<关键词>" --type <类型> --title "<标题>" --brief <�
 2. 在 Rune 桌面端重装 `rune-butler.zip`（v0.28.0）。首次加载会自动把原 Rune Store 的条目合并迁移到 server `ctx.storage`（按 id 去重，不丢数据），之后每 1.5 秒同步一次。
 3. 工具名不变（`butler_list / butler_add / ...`），但由 server 直接注册，后台回合可用，不再报 `This session isn't open in OpenCode (Rune)`。
 
+
+**多 server（管家在 Mac、看板权威在 78）**：在管家所在 server 的用户目录写 `~/.butler/server-bridge.json`：
+
+```json
+{ "url": "http://192.168.10.78:49375", "token": "rune-butler-local-v1" }
+```
+
+然后同样部署 server 插件。该机所有 `butler_*` 工具与 49375 桥接都会代理到 78 的权威数据，不会分裂；78 本机不要写这个配置。
+
 桥接仅监听 `0.0.0.0:49375` 并校验 `x-butler-token`，请仅在受信任网络使用。
 
 **回退**：安装 `http://192.168.10.78:8765/rune-butler-v0.27.0.zip`（或 git tag `v0.27.0`）并停用 `~/.config/opencode/plugins/rune-butler/` 即可回到 Rune Store 方案。
 
 ## 更新日志
 
+- **v0.28.1**：server 插件支持 `~/.butler/server-bridge.json` 远端权威转发，多台 OpenCode server（如 Mac 本机与 78）上的管家会话共用同一份看板工具与数据
 - **v0.28.0（server 迁移版）**：`butler_*` 工具与看板数据迁到 OpenCode server 插件（`ctx.tool.transform` + `ctx.storage`），后台回合不再经过 Rune 客户端 MCP 闸门，管家标签无需保持前台；Rune 面板通过 49375 桥接同步并自动迁移本地数据；skill 3.15.0 / agent 1.4.0；保留 v0.27.8 备份包用于回退
 - **v0.27.8**：「已清空」区里的分组头现在可点击展开/收起，展开后显示该分组最近 5 条已完成卡片
 - **v0.27.7**：统一各分组头样式——固定 accent 色条、始终显示「N 待验收」「N 完成」两枚同款浅底计数 chip，不再随状态/计数变化配色与数量
