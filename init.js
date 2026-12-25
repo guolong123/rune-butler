@@ -12,7 +12,7 @@ const STATUS_BG = {
     blocked: "status-danger-bg",
     done: "status-success-bg",
 };
-const version = "0.27.8";
+const version = "0.28.0";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -27,30 +27,115 @@ const ATTACH_MAX_TOTAL_MB = 500;
 module.exports = plugin.defineWindow((ctx) => {
     const { Layout, Server, Sessions, Servers, System, Tabs, Toast, Dialog, Process, App, Workspace, Http, Models } = ctx.services;
     const { Store } = ctx.services;
-    const todos = Store.Value("butler-todos", { items: [] });
-    const pinned = Store.Value("butler-pinned", true);
-    const skillVersion = Store.Value("butler-skill-version", "");
-    const agentVersion = Store.Value("butler-agent-version", "");
-    const groupMode = Store.Value("butler-group-v2", "project");
-    const watchExec = Store.Value("butler-watch-exec", true);
-    const digestAuto = Store.Value("butler-digest-auto", true);
-    const digestAt = Store.Value("butler-digest-at", 0);
-    const acks = Store.Value("butler-acks", {});
-    const butlerSession = Store.Value("butler-session", null);
+    // ---- Server 桥接：以 server 插件 ctx.storage 为权威数据源，Rune Store 作为本地同步缓存 ----
+    const BRIDGE_PORT = 49375;
+    const BRIDGE_TOKEN = "rune-butler-local-v1";
+    const storeBoxes = new Map();
+    const bridgeCache = new Map();
+    const bridgeChanged = ctx.CreateSignal();
+    let bridgeApplying = false;
+    let bridgeReady = false;
+    let bridgeTimer = null;
+
+    function bridgeBase() {
+        try {
+            const url = new URL(endpointOf(serverKey()) || "");
+            if (url.protocol.startsWith("http")) {
+                url.port = String(BRIDGE_PORT);
+                return url.origin;
+            }
+        } catch (error) { /* fall through */ }
+        return `http://127.0.0.1:${BRIDGE_PORT}`;
+    }
+    function bridgeRequest(path, method, body) {
+        return Http.FetchAsync({
+            url: `${bridgeBase()}/butler/${path}`,
+            method,
+            headers: { "x-butler-token": BRIDGE_TOKEN, "content-type": "application/json" },
+            ...(body !== undefined ? { json: body } : {}),
+            timeout: 5,
+        });
+    }
+    async function pushBridge(key, value) {
+        if (bridgeApplying) return;
+        try { await bridgeRequest("state", "POST", { key, value }); } catch (error) { /* offline */ }
+    }
+    function bridgeValue(name, def) {
+        const local = Store.Value(name, def);
+        storeBoxes.set(name, local);
+        return {
+            Get: () => bridgeCache.has(name) ? bridgeCache.get(name) : local.Get(),
+            Set: (value) => {
+                bridgeCache.set(name, value);
+                local.Set(value);
+                if (!bridgeApplying) void pushBridge(name, value);
+            },
+            Version: () => local.Version(),
+            Changed: local.Changed,
+        };
+    }
+    async function syncBridge() {
+        try {
+            const resp = await bridgeRequest("state", "GET");
+            if (!resp?.ok || !resp.json) return;
+            const remote = resp.json;
+            if (!bridgeReady) {
+                // 首次同步：把本地 Store 中 server 尚未拥有的条目合并过去，避免覆盖或丢失
+                const localTodos = storeBoxes.get("butler-todos")?.Get()?.items || [];
+                const remoteTodos = remote["butler-todos"]?.items || [];
+                const remoteIds = new Set(remoteTodos.map((item) => item.id));
+                const missing = localTodos.filter((item) => !remoteIds.has(item.id));
+                if (missing.length) {
+                    const merged = { ...remote };
+                    merged["butler-todos"] = { items: [...remoteTodos, ...missing] };
+                    for (const [key, box] of storeBoxes) {
+                        if (!Object.prototype.hasOwnProperty.call(merged, key)) {
+                            merged[key] = bridgeCache.has(key) ? bridgeCache.get(key) : box.Get();
+                        }
+                    }
+                    await bridgeRequest("state", "POST", { state: merged });
+                    Object.assign(remote, merged);
+                }
+                bridgeReady = true;
+            }
+            bridgeApplying = true;
+            for (const [key, box] of storeBoxes) {
+                if (!Object.prototype.hasOwnProperty.call(remote, key)) continue;
+                const next = remote[key];
+                if (JSON.stringify(box.Get()) !== JSON.stringify(next)) box.Set(next);
+                bridgeCache.set(key, next);
+            }
+            bridgeApplying = false;
+            bridgeChanged.Fire();
+        } catch (error) {
+            bridgeApplying = false;
+        }
+    }
+
+    const todos = bridgeValue("butler-todos", { items: [] });
+    const pinned = bridgeValue("butler-pinned", true);
+    const skillVersion = bridgeValue("butler-skill-version", "");
+    const agentVersion = bridgeValue("butler-agent-version", "");
+    const groupMode = bridgeValue("butler-group-v2", "project");
+    const watchExec = bridgeValue("butler-watch-exec", true);
+    const digestAuto = bridgeValue("butler-digest-auto", true);
+    const digestAt = bridgeValue("butler-digest-at", 0);
+    const acks = bridgeValue("butler-acks", {});
+    const butlerSession = bridgeValue("butler-session", null);
     // 管家豁免：这些会话的消息与回报不再转发给管家
-    const exempt = Store.Value("butler-exempt", {});
+    const exempt = bridgeValue("butler-exempt", {});
     // 按服务节点豁免：key 为 ServerInfo.key 或地址（http://host:port）
-    const exemptServers = Store.Value("butler-exempt-servers", {});
+    const exemptServers = bridgeValue("butler-exempt-servers", {});
     // 派活新建会话时使用的默认模型（provider/model），空 = 服务器默认
-    const modelPref = Store.Value("butler-model", "");
+    const modelPref = bridgeValue("butler-model", "");
     // 自动核对：关联 PR 全部合并且无待答表单时自动关闭条目
-    const autoReconcileOn = Store.Value("butler-auto-reconcile", true);
+    const autoReconcileOn = bridgeValue("butler-auto-reconcile", true);
     // 报告：日报/周报历史列表 + 每周自动生成开关（日报由早间巡检任务生成）
-    const weeklies = Store.Value("butler-weeklies", []);
-    const dailies = Store.Value("butler-dailies", []);
-    const weeklyAuto = Store.Value("butler-weekly-auto", false);
+    const weeklies = bridgeValue("butler-weeklies", []);
+    const dailies = bridgeValue("butler-dailies", []);
+    const weeklyAuto = bridgeValue("butler-weekly-auto", false);
     // 派活登记（替代服务器本地 ~/.butler/jobs.json，与具体节点解耦）
-    const dispatchJobs = Store.Value("butler-jobs", []);
+    const dispatchJobs = bridgeValue("butler-jobs", []);
     const changed = ctx.CreateSignal();
     const scanChanged = ctx.CreateSignal();
     const entry = ctx.CreateEditor();
@@ -103,7 +188,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const SYNC_AGENT_AUTOMATION = "butler-agent-sync";
     // 不使用全局布尔锁：首次调用若挂起会永久屏蔽后续同步（含强制命令）。
     // 改为按 server 记录最近一次错误，便于诊断；automation 注册本身幂等，可并发重入。
-    const syncErrors = Store.Value("butler-sync-errors", {});
+    const syncErrors = bridgeValue("butler-sync-errors", {});
     // 仅抑制同一 server 同一任务的并发重复调用，绝不永久锁死
     const syncInFlight = new Set();
 
@@ -821,7 +906,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const BUTLER_WRITE = /butler_(add|update|done|remove)/;
     const REPORT_COOLDOWN_MS = 5 * 60 * 1000;
     // 去重记录放 Store：多个窗口或多个插件实例共享，重载后也不会重复回报
-    const reportLog = Store.Value("butler-report-log", {});
+    const reportLog = bridgeValue("butler-report-log", {});
 
     function claimReportSlot(sessionID, nowMs) {
         const log = reportLog.Get() || {};
@@ -2279,7 +2364,7 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     function render(view, props) {
-        return view.Memo("butler", `${todos.Version()}:${scanChanged.Version()}:${pinned.Version()}:${groupMode.Version()}:${clearedToggled.Version()}:${collapsedChanged.Version()}:${digestAt.Version()}:${butlerSession.Version()}:${exempt.Version()}:${modelPref.Version()}:${weeklies.Version()}:${dailies.Version()}`, () => {
+        return view.Memo("butler", `${todos.Version()}:${scanChanged.Version()}:${pinned.Version()}:${groupMode.Version()}:${clearedToggled.Version()}:${collapsedChanged.Version()}:${bridgeChanged.Version()}:${digestAt.Version()}:${butlerSession.Version()}:${exempt.Version()}:${modelPref.Version()}:${weeklies.Version()}:${dailies.Version()}`, () => {
             const width = props.width || 460;
             const wide = width >= 700;
             const items = state().items;
@@ -2854,6 +2939,9 @@ module.exports = plugin.defineWindow((ctx) => {
         }),
     });
 
+    void syncBridge();
+    bridgeTimer = setInterval(() => void syncBridge(), 1500);
+
     ctx.AddCommand({
         id: "open", title: "Butler: 打开待验收工作台",
         slash: { name: "butler" }, requiresSession: true,
@@ -2979,7 +3067,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
     // 面板可见时每分钟心跳：数据过期就重扫，否则只刷新相对时间显示
     let disposed = false;
-    ctx.Disposing.Connect(() => { disposed = true; });
+    ctx.Disposing.Connect(() => { disposed = true; if (bridgeTimer) clearInterval(bridgeTimer); });
     function tick() {
         if (disposed) return;
         task.delay(60, () => {
@@ -3002,7 +3090,7 @@ module.exports = plugin.defineWindow((ctx) => {
     }
     tick();
 
-    registerButlerTools(ctx, { todos, System, scan, resolveServer, markCall: markButlerCall, digest: () => ingestDigest(true), materialize: materializeAttachment, readAttachment, listSessions, dispatchTask, sendPrompt: postPrompt, stopSession: (sessionID, server) => Server.RequestAsync("POST", `/api/session/${Server.EncodeUri(sessionID)}/interrupt`, undefined, { server: server || serverKey(), timeout: 15 }), getDispatchJobs: () => (Array.isArray(dispatchJobs.Get()) ? dispatchJobs.Get() : []) });
+    // butler_* 工具已迁到 OpenCode server 插件（ctx.tool.transform），不再注册 Rune 客户端 MCP
 
     void syncSkill();
     void syncAgent();

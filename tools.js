@@ -213,4 +213,4 @@ function registerButlerTools(ctx, deps) {
     });
 }
 
-module.exports = { registerButlerTools };
+module.exports = { registerButlerTools, tools };
