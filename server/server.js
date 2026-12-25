@@ -29,6 +29,28 @@ function remoteAuthority() {
     return null;
 }
 
+// 管家/插件主动发出的消息指纹：在 prompt 之前登记，Rune 插件监听时查询并跳过，避免自触发回声
+const ECHO_TTL_MS = 10 * 60 * 1000;
+const echoMarks = new Map();
+function echoKey(sessionID, text) {
+    return `${sessionID}\0${String(text || "").trim()}`;
+}
+function markEcho(sessionID, text) {
+    const key = echoKey(sessionID, text);
+    echoMarks.set(key, Date.now());
+    if (echoMarks.size > 500) {
+        const cutoff = Date.now() - ECHO_TTL_MS;
+        for (const [k, at] of echoMarks) if (at < cutoff) echoMarks.delete(k);
+    }
+}
+function isEcho(sessionID, text, consume = true) {
+    const key = echoKey(sessionID, text);
+    const at = echoMarks.get(key);
+    if (at === undefined) return false;
+    if (Date.now() - at > ECHO_TTL_MS || consume) echoMarks.delete(key);
+    return Date.now() - at <= ECHO_TTL_MS;
+}
+
 function clone(value) {
     return JSON.parse(JSON.stringify(value));
 }
@@ -218,6 +240,7 @@ async function dispatchTask(ctx, state, args, sessionId) {
         targetId = created?.id || created?.data?.id;
     }
     if (!targetId) throw new Error("无法创建或定位 worker 会话");
+    if (!remoteAuthority()) markEcho(targetId, args.brief);
     await sessionApi(ctx).prompt({ sessionID: targetId, text: args.brief });
     const job = {
         id: randomUUID().slice(0, 8), session: { id: targetId },
@@ -323,6 +346,7 @@ async function callTool(ctx, name, args, context) {
         return { total: jobs.length, jobs: args.status ? jobs.filter((j) => j.status === args.status) : jobs };
     }
     if (name === "send") {
+        if (!remoteAuthority()) markEcho(args.session_id, args.text);
         await sessionApi(ctx).prompt({ sessionID: args.session_id, text: args.text });
         return { sent: true, session_id: args.session_id };
     }
@@ -388,7 +412,18 @@ export default {
                         return Response.json((await ctx.session.create(await req.json())) ?? { ok: true });
                     }
                     if (url.pathname === "/butler/sessions/prompt" && req.method === "POST") {
-                        return Response.json((await ctx.session.prompt(await req.json())) ?? { ok: true });
+                        const body = await req.json();
+                        markEcho(body?.sessionID, body?.text);
+                        return Response.json((await ctx.session.prompt(body)) ?? { ok: true });
+                    }
+                    if (url.pathname === "/butler/echo/mark" && req.method === "POST") {
+                        const body = await req.json();
+                        markEcho(body?.session_id, body?.text);
+                        return Response.json({ ok: true });
+                    }
+                    if (url.pathname === "/butler/echo/check" && req.method === "POST") {
+                        const body = await req.json();
+                        return Response.json({ echo: isEcho(body?.session_id, body?.text, true) });
                     }
                     if (url.pathname === "/butler/sessions/interrupt" && req.method === "POST") {
                         return Response.json((await ctx.session.interrupt(await req.json())) ?? { ok: true });

@@ -12,7 +12,7 @@ const STATUS_BG = {
     blocked: "status-danger-bg",
     done: "status-success-bg",
 };
-const version = "0.28.2";
+const version = "0.28.3";
 const SCAN_TTL_MS = 60 * 1000;
 const RUNNING_WINDOW_MS = 6 * 60 * 60 * 1000;
 const ATTENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -954,7 +954,18 @@ module.exports = plugin.defineWindow((ctx) => {
         return entry;
     }
 
+    async function isPluginEcho(sessionID, text) {
+        try {
+            const resp = await bridgeRequest("echo/check", "POST", { session_id: sessionID, text });
+            return Boolean(resp?.ok && resp.json?.echo);
+        } catch (error) {
+            return false;
+        }
+    }
+
     async function postPrompt(sessionID, text, server) {
+        // 先登记指纹再发消息，保证 session.execution.started 到达时回声表已就绪
+        try { await bridgeRequest("echo/mark", "POST", { session_id: sessionID, text }); } catch (error) { /* offline */ }
         await Server.RequestAsync(
             "POST", `/api/session/${Server.EncodeUri(sessionID)}/prompt`,
             { text }, { server: server || serverKey(), timeout: 30 },
@@ -1168,6 +1179,8 @@ module.exports = plugin.defineWindow((ctx) => {
         const butlerServer = butler.server || serverKey();
         const text = await lastUserText(sessionID, readServer);
         if (!text) return;
+        // 管家/插件主动发出的消息（butler_send / butler_dispatch / postPrompt）不算用户新需求
+        if (await isPluginEcho(sessionID, text)) return;
         // 插件自发消息（通知/回报/看板回答/派活简报）不算用户新需求，避免回声循环
         if (PLUGIN_MSG.test(text) || /^【看板/.test(text)) return;
         if (/^You are a subagent spawned by another session/.test(text)) return;
