@@ -77,6 +77,41 @@ function resolveServer(sessionId, server) {
     return server || undefined;
 }
 
+// 会话类工具在远端权威 server 上执行，避免 Mac 本地会话表查不到 78 的 session
+function sessionApi(ctx) {
+    const remote = remoteAuthority();
+    if (!remote) {
+        return {
+            list: (input) => Promise.resolve(ctx.session.list(input)),
+            create: (input) => Promise.resolve(ctx.session.create(input)),
+            prompt: (input) => Promise.resolve(ctx.session.prompt(input)),
+            interrupt: (input) => Promise.resolve(ctx.session.interrupt(input)),
+        };
+    }
+    const post = async (path, body) => {
+        const resp = await fetch(`${remote.url}/butler/${path}`, {
+            method: "POST",
+            headers: { "x-butler-token": remote.token, "content-type": "application/json" },
+            body: JSON.stringify(body || {}),
+        });
+        if (!resp.ok) throw new Error(`session bridge ${path} failed: ${resp.status} ${await resp.text()}`);
+        return resp.json();
+    };
+    return {
+        list: async (input) => {
+            const resp = await fetch(
+                `${remote.url}/butler/sessions?limit=${encodeURIComponent(String(input?.limit || 100))}`,
+                { headers: { "x-butler-token": remote.token } },
+            );
+            if (!resp.ok) throw new Error(`session bridge list failed: ${resp.status}`);
+            return resp.json();
+        },
+        create: (input) => post("sessions/create", input),
+        prompt: (input) => post("sessions/prompt", input),
+        interrupt: (input) => post("sessions/interrupt", input),
+    };
+}
+
 function attachmentDir() {
     return path.join(os.homedir(), ".butler", "attachments");
 }
@@ -138,16 +173,13 @@ async function mergeDigest(ctx, state) {
     return { home: os.homedir(), read: true, parsed: true, items: incoming.length, added, updated };
 }
 
-function scanSessions(ctx, state) {
-    let list = [];
+async function scanSessions(ctx, state) {
     try {
-        const result = ctx.session.list({ limit: 100 });
-        if (result && typeof result.then === "function") return Promise.resolve(result).then((r) => scanFromList(r, state));
-        list = result?.data || result || [];
+        const result = await sessionApi(ctx).list({ limit: 100 });
+        return scanFromList(result, state);
     } catch (error) {
         return { error: String(error?.message || error), running: [], attention: [] };
     }
-    return scanFromList({ data: list }, state);
 }
 
 function scanFromList(result, state) {
@@ -176,17 +208,17 @@ async function dispatchTask(ctx, state, args, sessionId) {
     let targetId = args.session_id;
     if (!targetId && (args.match || args.title)) {
         const needle = String(args.match || args.title).toLowerCase();
-        const list = await ctx.session.list({ limit: 100 });
+        const list = await sessionApi(ctx).list({ limit: 100 });
         const found = (list?.data || list || []).find((s) =>
             String(s.title || "").toLowerCase().includes(needle) || String(s.directory || "").toLowerCase().includes(needle));
         if (found) targetId = found.id;
     }
     if (!targetId) {
-        const created = await ctx.session.create({ title: args.title || "Butler worker" });
+        const created = await sessionApi(ctx).create({ title: args.title || "Butler worker" });
         targetId = created?.id || created?.data?.id;
     }
     if (!targetId) throw new Error("无法创建或定位 worker 会话");
-    await ctx.session.prompt({ sessionID: targetId, text: args.brief });
+    await sessionApi(ctx).prompt({ sessionID: targetId, text: args.brief });
     const job = {
         id: randomUUID().slice(0, 8), session: { id: targetId },
         title: args.title || "", directory: args.directory || "", status: "running",
@@ -263,7 +295,7 @@ async function callTool(ctx, name, args, context) {
     if (name === "digest") return mergeDigest(ctx, state);
     if (name === "scan") return scanSessions(ctx, state);
     if (name === "sessions") {
-        const result = await ctx.session.list({ limit: args.limit || 100 });
+        const result = await sessionApi(ctx).list({ limit: args.limit || 100 });
         let found = Array.isArray(result) ? result : (result?.data || []);
         if (args.query || args.directory) {
             const needle = String(args.query || "").toLowerCase();
@@ -291,11 +323,11 @@ async function callTool(ctx, name, args, context) {
         return { total: jobs.length, jobs: args.status ? jobs.filter((j) => j.status === args.status) : jobs };
     }
     if (name === "send") {
-        await ctx.session.prompt({ sessionID: args.session_id, text: args.text });
+        await sessionApi(ctx).prompt({ sessionID: args.session_id, text: args.text });
         return { sent: true, session_id: args.session_id };
     }
     if (name === "stop") {
-        await ctx.session.interrupt({ sessionID: args.session_id, resume: false });
+        await sessionApi(ctx).interrupt({ sessionID: args.session_id, resume: false });
         return { interrupted: true, session_id: args.session_id };
     }
     throw new Error(`Unknown tool: ${name}`);
@@ -347,6 +379,19 @@ export default {
                             return Response.json({ ok: true, key: body.key });
                         }
                         return Response.json({ ok: false, error: "expected { key, value } or { state }" }, { status: 400 });
+                    }
+                    if (url.pathname === "/butler/sessions" && req.method === "GET") {
+                        const limit = Number(url.searchParams.get("limit")) || 100;
+                        return Response.json({ data: (await ctx.session.list({ limit }))?.data || [] });
+                    }
+                    if (url.pathname === "/butler/sessions/create" && req.method === "POST") {
+                        return Response.json((await ctx.session.create(await req.json())) ?? { ok: true });
+                    }
+                    if (url.pathname === "/butler/sessions/prompt" && req.method === "POST") {
+                        return Response.json((await ctx.session.prompt(await req.json())) ?? { ok: true });
+                    }
+                    if (url.pathname === "/butler/sessions/interrupt" && req.method === "POST") {
+                        return Response.json((await ctx.session.interrupt(await req.json())) ?? { ok: true });
                     }
                     if (url.pathname === "/butler/events") {
                         const encoder = new TextEncoder();
